@@ -1,0 +1,356 @@
+name: Go release - publish
+
+# Reusable stage 2 of a release: publishes the draft created by go-release-build.yml. Each Windows
+# drop-off (unsigned-<name>.exe) must have a matching signed-<name>.exe uploaded by DevOps; it is checked
+# (Authenticode chain, signer subject, and that it is the same build once the signature is removed) and
+# published as <name>.exe. checksums.txt is regenerated over every asset and signed with Cosign. Then the
+# draft is published and, optionally, the Docker image is pushed from the published Linux binaries.
+# Re-running on an already published release skips straight to Docker.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag of the draft release to publish"
+        required: true
+        type: string
+      docker:
+        description: "Push the Docker image from the published release"
+        required: false
+        default: false
+        type: boolean
+      dev:
+        description: "Test run: prerelease, never `latest` (GitHub or Docker), may start from any ref"
+        required: false
+        default: true
+        type: boolean
+      docker_image:
+        required: false
+        default: ""
+        type: string
+      windows_signer_subject:
+        description: "Text the Authenticode signer subject must contain (case-insensitive)"
+        required: false
+        default: Checkmarx
+        type: string
+      dockerhub_username:
+        required: false
+        default: ""
+        type: string
+      linux_runner:
+        required: false
+        default: cx-public-ubuntu-x64
+        type: string
+      release_environment:
+        description: "Environment that holds the release secrets"
+        required: false
+        default: release
+        type: string
+    secrets:
+      STEP_SECURITY_API_KEY:
+        required: false
+      ECHO_LIBRARIES_ACCESS_KEY:
+        required: false
+      SECRET_MANAGER_ROLE_ARN:
+        required: false
+      SECRET_MANAGER_AWS_REGION:
+        required: false
+      SECRET_MANAGER_SECRET_NAME:
+        required: false
+      DOCKERHUB_OIDC_CONNECTIONID:
+        required: false
+    outputs:
+      release_url:
+        description: "URL of the published release"
+        value: ${{ jobs.verify-and-publish.outputs.release_url }}
+
+permissions: {}            # workflow default — deny all
+
+jobs:
+  verify-and-publish:
+    name: Verify Windows signatures and publish
+    runs-on: ${{ inputs.linux_runner }}
+    environment: ${{ inputs.release_environment }}
+    timeout-minutes: 20
+    permissions:
+      contents: write      # download, upload and delete assets; publish the draft
+      id-token: write      # AWS OIDC for Secrets Manager (Cosign keys)
+    outputs:
+      already_published: ${{ steps.state.outputs.already_published }}
+      release_url: ${{ steps.publish.outputs.url || steps.state.outputs.url }}
+    steps:
+      - name: Install Harden Runner
+        uses: checkmarx/harden-runner-action@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        with:
+          use-policy-store: true
+          api-key: ${{ secrets.STEP_SECURITY_API_KEY }}
+
+      - name: Check inputs and release state
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TAG: ${{ inputs.tag }}
+          DEV: ${{ inputs.dev }}
+          DOCKER: ${{ inputs.docker }}
+          DOCKER_IMAGE: ${{ inputs.docker_image }}
+          DOCKERHUB_USERNAME: ${{ inputs.dockerhub_username }}
+          SIGNER_SUBJECT: ${{ inputs.windows_signer_subject }}
+        run: |
+          set -euo pipefail
+          errors=()
+          if [ "$DEV" != "true" ] && [ "$REF" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            errors+=("Non-dev releases must be published from the default branch (refs/heads/${DEFAULT_BRANCH}), not ${REF}. Use dev: true for test runs.")
+          fi
+          # An empty subject would match any signer
+          [ -n "$SIGNER_SUBJECT" ] || errors+=("windows_signer_subject must not be empty.")
+          if [ "$DOCKER" = "true" ]; then
+            [ -n "$DOCKER_IMAGE" ]       || errors+=("docker requires docker_image.")
+            [ -n "$DOCKERHUB_USERNAME" ] || errors+=("docker requires dockerhub_username.")
+          fi
+          if [ "${#errors[@]}" -gt 0 ]; then
+            printf '::error::%s\n' "${errors[@]}"
+            exit 1
+          fi
+
+          if ! state="$(gh release view "$TAG" --json isDraft,isPrerelease,url 2>/dev/null)"; then
+            echo "::error::No release ${TAG}"
+            exit 1
+          fi
+          is_draft="$(jq -r .isDraft <<< "$state")"
+          is_prerelease="$(jq -r .isPrerelease <<< "$state")"
+          url="$(jq -r .url <<< "$state")"
+          # A dev build may come from any ref, so it must never be published (or tagged in Docker) as latest
+          if [ "$DEV" != "true" ] && [ "$is_prerelease" = "true" ]; then
+            echo "::error::Release ${TAG} is a prerelease (a dev build); publish it with dev: true"
+            exit 1
+          fi
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+          if [ "$is_draft" = "false" ]; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} is already published (${url}); skipping to Docker." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure AWS Credentials for Secrets Manager
+        if: steps.state.outputs.already_published == 'false'
+        uses: step-security/configure-aws-credentials@169c21e4c75dca522fb69a37bfdb5d8d634b9da4 # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
+          aws-region: ${{ secrets.SECRET_MANAGER_AWS_REGION }}
+          role-session-name: release-publish-cosign
+
+      - name: Fetch Cosign keys from AWS Secrets Manager
+        if: steps.state.outputs.already_published == 'false'
+        uses: step-security/aws-secretsmanager-get-secrets@102b6b2a2528747bcc321bb99ef326d8be7ef58f # v3.0.1
+        with:
+          secret-ids: |
+            COSIGN_PRIVATE_KEY,cosign/private_key
+            COSIGN_PUBLIC_KEY,cosign/public_key
+            COSIGN_PASSWORD,cosign/password
+
+      # Checked before the release is touched
+      - name: Validate Cosign keys
+        if: steps.state.outputs.already_published == 'false'
+        run: |
+          set -euo pipefail
+          tmp_key="$(mktemp)"; tmp_pub="$(mktemp)"
+          trap 'rm -f "${tmp_key}" "${tmp_pub}"' EXIT
+          printf '%s' "${COSIGN_PRIVATE_KEY}" > "${tmp_key}"
+          printf '%s' "${COSIGN_PUBLIC_KEY}"  > "${tmp_pub}"
+          grep -q "BEGIN ENCRYPTED SIGSTORE PRIVATE KEY" "${tmp_key}" \
+            || { echo "::error::COSIGN_PRIVATE_KEY is not a Sigstore private key PEM"; exit 1; }
+          grep -q "BEGIN PUBLIC KEY" "${tmp_pub}" \
+            || { echo "::error::COSIGN_PUBLIC_KEY is not a public key PEM"; exit 1; }
+          [ "$(wc -l < "${tmp_key}")" -ge 2 ] \
+            || { echo "::error::COSIGN_PRIVATE_KEY has no line breaks after decoding"; exit 1; }
+          [ "$(wc -l < "${tmp_pub}")" -ge 2 ] \
+            || { echo "::error::COSIGN_PUBLIC_KEY has no line breaks after decoding"; exit 1; }
+          echo "Cosign keys look structurally valid."
+
+      - name: Install Cosign
+        if: steps.state.outputs.already_published == 'false'
+        uses: step-security/cosign-installer@8c02650536457a1c912424ab6cb9734aa3eceb56 # v4.1.1
+
+      - name: Install osslsigncode
+        if: steps.state.outputs.already_published == 'false'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q osslsigncode
+
+      - name: Download draft assets
+        if: steps.state.outputs.already_published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          mkdir -p "$ASSETS_DIR"
+          gh release download "$TAG" --dir "$ASSETS_DIR"
+          ls -la "$ASSETS_DIR"
+
+      # Each unsigned-X.exe needs a signed-X.exe that chains to a trusted CA, is signed by the expected
+      # subject and, with its signature removed, is byte-identical to unsigned-X.exe. It is renamed to X.exe.
+      # CA_FILE is for local tests only.
+      - name: Verify Windows signatures
+        if: steps.state.outputs.already_published == 'false'
+        env:
+          TAG: ${{ inputs.tag }}
+          SIGNER_SUBJECT: ${{ inputs.windows_signer_subject }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ca="${CA_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$ASSETS_DIR"
+          for unsigned in unsigned-*.exe; do
+            name="${unsigned#unsigned-}"
+            signed="signed-${name}"
+            if [ ! -f "$signed" ]; then
+              echo "::error::Missing ${signed} (the signed copy of ${unsigned}); upload it to the draft release ${TAG}"
+              exit 1
+            fi
+            if ! out="$(osslsigncode verify -CAfile "$ca" -in "$signed" 2>&1)"; then
+              echo "$out"
+              echo "::error::Authenticode verification failed for ${signed}"
+              exit 1
+            fi
+            echo "$out"
+            if ! grep -i 'Subject' <<< "$out" | grep -qiF -- "$SIGNER_SUBJECT"; then
+              echo "::error::Signer subject does not contain '${SIGNER_SUBJECT}' (${signed})"
+              exit 1
+            fi
+            osslsigncode remove-signature -in "$signed" -out "${work}/${name}" > /dev/null
+            # Signing tools rewrite the 4-byte PE CheckSum (optional header + 0x40, i.e. e_lfanew + 0x58),
+            # so it is zeroed in both files; every other byte must match.
+            pe="$(od -An -t u4 -j 60 -N 4 "$unsigned" | tr -d ' ')"
+            [[ "$pe" =~ ^[0-9]+$ ]] || { echo "::error::${unsigned} is not a PE file"; exit 1; }
+            off=$((pe + 88))
+            hash_pe() { { head -c "$off" "$1"; printf '\0\0\0\0'; tail -c +$((off + 5)) "$1"; } | sha256sum; }
+            if [ "$(hash_pe "${work}/${name}")" != "$(hash_pe "$unsigned")" ]; then
+              echo "::error::${signed} is not a signed copy of ${unsigned}"
+              exit 1
+            fi
+            mv "$signed" "$name"
+            echo "Verified ${signed} -> ${name}" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Generate checksums.txt
+        if: steps.state.outputs.already_published == 'false'
+        env:
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          cd "$ASSETS_DIR"
+          files=()
+          for f in *; do
+            case "$f" in
+              unsigned-*|signed-*|checksums.txt*|cosign.pub) ;;
+              *) files+=("$f") ;;
+            esac
+          done
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::No release assets to checksum"; exit 1; }
+          sha256sum --text -- "${files[@]}" > checksums.txt # "<hash>  <name>", the format go-release-docker.yml expects
+          cat checksums.txt
+
+      # --use-signing-config=false: with cosign v3 defaults sign-blob only writes a bundle and ignores
+      # --output-signature; this keeps the detached signature (the entry still goes to Rekor).
+      - name: Sign checksums.txt with Cosign
+        if: steps.state.outputs.already_published == 'false'
+        env:
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          cd "$ASSETS_DIR"
+          cosign sign-blob --yes --use-signing-config=false --key env://COSIGN_PRIVATE_KEY \
+            --output-signature checksums.txt.sig checksums.txt
+          printf '%s\n' "${COSIGN_PUBLIC_KEY}" > cosign.pub
+          cosign verify-blob --key cosign.pub --signature checksums.txt.sig checksums.txt
+
+      - name: Upload signed files and remove drop-offs
+        if: steps.state.outputs.already_published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd "$ASSETS_DIR"
+          upload=()
+          for unsigned in unsigned-*.exe; do upload+=("${unsigned#unsigned-}"); done
+          upload+=(checksums.txt checksums.txt.sig cosign.pub)
+          gh release upload "$TAG" "${upload[@]}" --clobber
+          names="$(gh release view "$TAG" --json assets -q '.assets[].name')"
+          for a in $names; do
+            case "$a" in
+              unsigned-*|signed-*) gh release delete-asset "$TAG" "$a" --yes ;;
+            esac
+          done
+
+      - name: Check final asset list
+        if: steps.state.outputs.already_published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          expected="$( { awk '{print $2}' "${ASSETS_DIR}/checksums.txt"; printf '%s\n' checksums.txt checksums.txt.sig cosign.pub; } | sort)"
+          actual="$(gh release view "$TAG" --json assets -q '.assets[].name' | sort)"
+          if [ "$expected" != "$actual" ]; then
+            comm -13 <(echo "$expected") <(echo "$actual") | sed 's/^/::error::Unexpected asset on release: /'
+            comm -23 <(echo "$expected") <(echo "$actual") | sed 's/^/::error::Missing asset on release: /'
+            exit 1
+          fi
+          echo "Assets match checksums.txt plus checksums.txt.sig and cosign.pub."
+
+      - name: Publish release
+        id: publish
+        if: steps.state.outputs.already_published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          DEV: ${{ inputs.dev }}
+        run: |
+          set -euo pipefail
+          args=("$TAG" --draft=false)
+          if [ "$DEV" = "true" ]; then
+            args+=(--prerelease --latest=false)
+          else
+            args+=(--latest)
+          fi
+          gh release edit "${args[@]}"
+          url="$(gh release view "$TAG" --json url -q .url)"
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+          echo "### Published ${TAG}: ${url}" >> "$GITHUB_STEP_SUMMARY"
+
+  docker:
+    name: Docker image
+    needs: verify-and-publish
+    if: inputs.docker && needs.verify-and-publish.result == 'success'
+    permissions:
+      contents: read       # checkout and release download in the called workflow
+      id-token: write      # Docker Hub OIDC + AWS OIDC (Cosign keys)
+    uses: ./.github/workflows/go-release-docker.yml # zizmor: ignore[self-repository] local reusable workflow; becomes a pinned ref when moved to plugins-release-workflow
+    with:
+      tag: ${{ inputs.tag }}
+      docker_image: ${{ inputs.docker_image }}
+      push_latest: ${{ !inputs.dev }}
+      binaries_from: release
+      dockerhub_username: ${{ inputs.dockerhub_username }}
+      linux_runner: ${{ inputs.linux_runner }}
+      release_environment: ${{ inputs.release_environment }}
+    # Same-repo workflow; it declares the secrets it reads.
+    secrets: inherit # zizmor: ignore[secrets-inherit]

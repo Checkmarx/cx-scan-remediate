@@ -1,0 +1,242 @@
+name: Go release - Docker
+
+# Reusable: builds a multi-arch (linux/amd64, linux/arm64) image from prebuilt Linux binaries, pushes it to
+# Docker Hub and signs it with Cosign by digest. Binaries come from the published GitHub release
+# (binaries_from: release, verified against checksums.txt) or from the `dist` artifact of the calling run
+# (binaries_from: artifact). The Dockerfile expects cxscanremediate-amd64 / cxscanremediate-arm64 in its context.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag; also the image tag"
+        required: true
+        type: string
+      docker_image:
+        description: "Image name, e.g. checkmarx/cx-scan-remediate"
+        required: true
+        type: string
+      push_latest:
+        description: "Also push the `latest` tag"
+        required: false
+        default: false
+        type: boolean
+      binaries_from:
+        description: "Where the Linux binaries come from: release | artifact"
+        required: false
+        default: release
+        type: string
+      dockerhub_username:
+        description: "Docker Hub username for the OIDC login"
+        required: false
+        default: ""
+        type: string
+      linux_runner:
+        required: false
+        default: cx-public-ubuntu-x64
+        type: string
+      release_environment:
+        description: "Environment that holds the release secrets"
+        required: false
+        default: release
+        type: string
+    secrets:
+      STEP_SECURITY_API_KEY:
+        required: false
+      SECRET_MANAGER_ROLE_ARN:
+        required: false
+      SECRET_MANAGER_AWS_REGION:
+        required: false
+      SECRET_MANAGER_SECRET_NAME:
+        required: false
+      DOCKERHUB_OIDC_CONNECTIONID:
+        required: false
+    outputs:
+      digest:
+        description: "Digest of the pushed multi-arch image index"
+        value: ${{ jobs.docker.outputs.digest }}
+
+permissions: {}            # workflow default — deny all
+
+jobs:
+  docker:
+    name: Build, push and sign image
+    runs-on: ${{ inputs.linux_runner }}
+    environment: ${{ inputs.release_environment }}
+    timeout-minutes: 30
+    permissions:
+      contents: read       # checkout, release download
+      id-token: write      # Docker Hub OIDC + AWS OIDC (Cosign keys)
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Install Harden Runner
+        uses: checkmarx/harden-runner-action@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        with:
+          use-policy-store: true
+          api-key: ${{ secrets.STEP_SECURITY_API_KEY }}
+
+      - name: Check inputs and secrets
+        env:
+          BINARIES_FROM: ${{ inputs.binaries_from }}
+          DOCKERHUB_USERNAME: ${{ inputs.dockerhub_username }}
+          HAS_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN != '' }}
+          HAS_AWS_REGION: ${{ secrets.SECRET_MANAGER_AWS_REGION != '' }}
+          HAS_OIDC_CONNECTIONID: ${{ secrets.DOCKERHUB_OIDC_CONNECTIONID != '' }}
+        run: |
+          set -euo pipefail
+          errors=()
+          case "$BINARIES_FROM" in
+            release|artifact) ;;
+            *) errors+=("binaries_from must be 'release' or 'artifact', got '${BINARIES_FROM}'.") ;;
+          esac
+          [ -n "$DOCKERHUB_USERNAME" ]           || errors+=("docker requires dockerhub_username.")
+          [ "$HAS_ROLE_ARN" = "true" ]          || errors+=("docker requires SECRET_MANAGER_ROLE_ARN (Cosign keys).")
+          [ "$HAS_AWS_REGION" = "true" ]        || errors+=("docker requires SECRET_MANAGER_AWS_REGION (Cosign keys).")
+          [ "$HAS_OIDC_CONNECTIONID" = "true" ] || errors+=("docker requires DOCKERHUB_OIDC_CONNECTIONID.")
+          if [ "${#errors[@]}" -gt 0 ]; then
+            printf '::error::%s\n' "${errors[@]}"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download dist
+        if: inputs.binaries_from == 'artifact'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Stage binaries
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          BINARIES_FROM: ${{ inputs.binaries_from }}
+        run: |
+          set -euo pipefail
+          ctx="${RUNNER_TEMP}/docker-context"
+          mkdir -p "$ctx"
+          cp Dockerfile .dockerignore "$ctx/"
+
+          if [ "$BINARIES_FROM" = "release" ]; then
+            dl="${RUNNER_TEMP}/release-download"
+            mkdir -p "$dl"
+            gh release download "$TAG" --dir "$dl" -p 'cxscanremediate_linux_*' -p checksums.txt
+            cd "$dl"
+            [ -f checksums.txt ] || { echo "::error::Release ${TAG} has no checksums.txt"; exit 1; }
+            # Every downloaded file (tarballs included) must be listed in checksums.txt and match it.
+            for f in cxscanremediate_linux_*; do
+              awk '{print $2}' checksums.txt | grep -qxF -- "$f" \
+                || { echo "::error::${f} is not listed in checksums.txt of release ${TAG}"; exit 1; }
+            done
+            sha256sum -c --ignore-missing checksums.txt
+            cd - >/dev/null
+          fi
+
+          for arch in amd64 arm64; do
+            name="cxscanremediate_linux_${arch}"
+            if [ "$BINARIES_FROM" = "release" ]; then
+              src="${dl}/${name}"
+            else
+              src="$(jq -r --arg n "$name" '.[] | select(.type == "Binary" and .name == $n) | .path' dist/artifacts.json | head -n 1)"
+            fi
+            if [ -z "$src" ] || [ ! -f "$src" ]; then
+              echo "::error::${name} not found (binaries_from: ${BINARIES_FROM}); the image needs both linux/amd64 and linux/arm64"
+              exit 1
+            fi
+            cp "$src" "${ctx}/cxscanremediate-${arch}"
+            chmod +x "${ctx}/cxscanremediate-${arch}" # artifacts do not keep the exec bit
+          done
+          ls -la "$ctx"
+          echo "context=${ctx}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS Credentials for Secrets Manager
+        uses: step-security/configure-aws-credentials@169c21e4c75dca522fb69a37bfdb5d8d634b9da4 # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
+          aws-region: ${{ secrets.SECRET_MANAGER_AWS_REGION }}
+          role-session-name: release-cosign-secrets
+
+      - name: Fetch Cosign keys from AWS Secrets Manager
+        uses: step-security/aws-secretsmanager-get-secrets@102b6b2a2528747bcc321bb99ef326d8be7ef58f # v3.0.1
+        with:
+          secret-ids: |
+            COSIGN_PRIVATE_KEY,cosign/private_key
+            COSIGN_PUBLIC_KEY,cosign/public_key
+            COSIGN_PASSWORD,cosign/password
+
+      # Checked before pushing, so a bad key never leaves an unsigned image behind
+      - name: Validate Cosign keys
+        run: |
+          set -euo pipefail
+          tmp_key="$(mktemp)"; tmp_pub="$(mktemp)"
+          trap 'rm -f "${tmp_key}" "${tmp_pub}"' EXIT
+          printf '%s' "${COSIGN_PRIVATE_KEY}" > "${tmp_key}"
+          printf '%s' "${COSIGN_PUBLIC_KEY}"  > "${tmp_pub}"
+          grep -q "BEGIN ENCRYPTED SIGSTORE PRIVATE KEY" "${tmp_key}" \
+            || { echo "::error::COSIGN_PRIVATE_KEY is not a Sigstore private key PEM"; exit 1; }
+          grep -q "BEGIN PUBLIC KEY" "${tmp_pub}" \
+            || { echo "::error::COSIGN_PUBLIC_KEY is not a public key PEM"; exit 1; }
+          [ "$(wc -l < "${tmp_key}")" -ge 2 ] \
+            || { echo "::error::COSIGN_PRIVATE_KEY has no line breaks after decoding"; exit 1; }
+          [ "$(wc -l < "${tmp_pub}")" -ge 2 ] \
+            || { echo "::error::COSIGN_PUBLIC_KEY has no line breaks after decoding"; exit 1; }
+          echo "Cosign keys look structurally valid."
+
+      - name: Install Cosign
+        uses: step-security/cosign-installer@8c02650536457a1c912424ab6cb9734aa3eceb56 # v4.1.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to Docker Hub
+        uses: step-security/docker-login-action@bd6978fd4ef9a5f78130095b298b8a721afcb0d8 # v4.5.1
+        with:
+          username: ${{ inputs.dockerhub_username }}
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ secrets.DOCKERHUB_OIDC_CONNECTIONID }}
+
+      - name: Build and push image
+        id: push
+        env:
+          TAG: ${{ inputs.tag }}
+          IMAGE: ${{ inputs.docker_image }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
+          CONTEXT: ${{ steps.stage.outputs.context }}
+        run: |
+          set -euo pipefail
+          tags=(-t "${IMAGE}:${TAG}")
+          [ "$PUSH_LATEST" = "true" ] && tags+=(-t "${IMAGE}:latest")
+          meta="${RUNNER_TEMP}/docker-metadata.json"
+          docker buildx build "$CONTEXT" \
+            --platform linux/amd64,linux/arm64 \
+            "${tags[@]}" \
+            --push \
+            --metadata-file "$meta"
+          digest="$(jq -r '."containerimage.digest" // empty' "$meta")"
+          [[ "$digest" == sha256:* ]] || { echo "::error::No image digest in buildx metadata"; cat "$meta"; exit 1; }
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Docker image pushed"
+            echo "- \`${IMAGE}:${TAG}\`"
+            [ "$PUSH_LATEST" = "true" ] && echo "- \`${IMAGE}:latest\`"
+            echo "- digest \`${digest}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sign and verify image with Cosign
+        env:
+          IMAGE: ${{ inputs.docker_image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE}@${DIGEST}"
+          pub="$(mktemp)"; trap 'rm -f "$pub"' EXIT
+          printf '%s' "${COSIGN_PUBLIC_KEY}" > "$pub"
+          cosign verify --key "$pub" "${IMAGE}@${DIGEST}" > /dev/null
+          echo "Signed and verified \`${IMAGE}@${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"

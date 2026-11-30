@@ -46,8 +46,6 @@ on:
     secrets:
       STEP_SECURITY_API_KEY:
         required: false
-      ECHO_LIBRARIES_ACCESS_KEY:
-        required: false
       SECRET_MANAGER_ROLE_ARN:
         required: false
       SECRET_MANAGER_AWS_REGION:

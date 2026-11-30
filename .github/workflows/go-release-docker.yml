@@ -132,10 +132,11 @@ jobs:
             [ -f checksums.txt ] || { echo "::error::Release ${TAG} has no checksums.txt"; exit 1; }
             # Every downloaded file (tarballs included) must be listed in checksums.txt and match it.
             for f in cxscanremediate_linux_*; do
-              awk '{print $2}' checksums.txt | grep -qxF -- "$f" \
+              awk '{sub(/^\*/, "", $2); print $2}' checksums.txt | grep -qxF -- "$f" \
                 || { echo "::error::${f} is not listed in checksums.txt of release ${TAG}"; exit 1; }
             done
-            sha256sum -c --ignore-missing checksums.txt
+            sha256sum -c --ignore-missing checksums.txt \
+              || { echo "::error::Checksum verification failed for release ${TAG}"; exit 1; }
             cd - >/dev/null
           fi
 

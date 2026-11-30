@@ -429,7 +429,10 @@ jobs:
             cp "$path" "${stage}/${name}"
           done < <(jq -r '.[]
             | select((.type == "Binary" and (.name | startswith("cxscanremediate_"))) or .type == "Archive")
-            | [.type, (.goos // ""), .name, .path] | @tsv' dist/artifacts.json)
+            | [.type, (.goos // "-"), .name, .path] | @tsv' dist/artifacts.json)
+          # The process substitution hides jq failures from set -e, so check the result
+          built=("$stage"/*)
+          [ -e "${built[0]}" ] || { echo "::error::No release assets found in dist/artifacts.json"; exit 1; }
 
           read -r -a extras <<< "$EXTRA_ASSETS"
           for f in "${extras[@]}"; do
@@ -438,7 +441,6 @@ jobs:
           done
 
           assets=("$stage"/*)
-          [ -e "${assets[0]}" ] || { echo "::error::No release assets found in dist/artifacts.json"; exit 1; }
 
           args=("$TAG" "${assets[@]}" --draft --target "$RELEASE_SHA" --title "${TITLE_PREFIX} ${TAG}" --generate-notes)
           [ "$DEV" = "true" ] && args+=(--prerelease)

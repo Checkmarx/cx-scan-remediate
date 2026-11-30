@@ -4,8 +4,10 @@ name: Go release - build
 # and notarized with gon), then either create a draft release (Windows binaries attached as unsigned-<name>
 # for DevOps to sign) or, in Docker-only mode, push the image straight from the build. The draft carries
 # build-manifest.txt (tag, commit, ref, dev flag and the SHA-256 of every other draft asset), Cosign-signed in
-# the release environment; publish refuses a draft that does not match it. Nothing is published here:
-# go-release-publish.yml publishes the draft. On failure the draft (never a published release) is deleted.
+# the release environment; go-release-publish.yml refuses a draft that does not match it, then publishes it.
+# Dev runs (dev: true) sign nothing: Linux runner only, no manifest, Windows .exe under its real name,
+# checksums.txt generated here, and the release is published by this run as a prerelease that is never
+# `latest`; Docker (if on) pushes <tag> only, unsigned. On failure a draft (never a published release) is deleted.
 
 on:
   workflow_call:
@@ -27,17 +29,17 @@ on:
         default: true
         type: boolean
       create_release:
-        description: "Create a draft GitHub release with the built assets"
+        description: "Create a GitHub release with the built assets (a draft unless dev)"
         required: false
         default: true
         type: boolean
       docker:
-        description: "Docker image. With create_release it is pushed at publish; without it, pushed by this run"
+        description: "Docker image. Non-dev with create_release: pushed at publish; otherwise pushed by this run"
         required: false
         default: false
         type: boolean
       dev:
-        description: "Test run: prerelease, no Docker `latest`, may start from any ref"
+        description: "Test run: unsigned, published as a prerelease (never `latest`) by this run, may start from any ref"
         required: false
         default: true
         type: boolean
@@ -95,7 +97,7 @@ on:
         required: false
     outputs:
       release_url:
-        description: "URL of the draft release (empty when create_release is false)"
+        description: "URL of the release (draft unless dev; empty when create_release is false)"
         value: ${{ jobs.draft-release.outputs.release_url }}
 
 permissions: {}            # workflow default — deny all
@@ -189,16 +191,16 @@ jobs:
   build:
     name: Build (GoReleaser)
     needs: preflight
-    runs-on: ${{ inputs.macos && inputs.macos_runner || inputs.linux_runner }}
+    # Dev cross-compiles darwin unsigned on Linux
+    runs-on: ${{ inputs.macos && !inputs.dev && inputs.macos_runner || inputs.linux_runner }}
     environment: ${{ inputs.release_environment }}
     timeout-minutes: 90
     permissions:
       contents: read       # checkout
       id-token: write      # AWS OIDC for Secrets Manager (macOS signing)
     env:
-      # Credential-free proxy URL; the access key is supplied through GOAUTH below
-      GOPROXY: ${{ secrets.ECHO_LIBRARIES_ACCESS_KEY != '' && 'https://golang.echohq.com' || 'https://proxy.golang.org,direct' }}
-      HAS_ECHO_KEY: ${{ secrets.ECHO_LIBRARIES_ACCESS_KEY != '' }}
+      # As in Checkmarx/ast-cli (key as the Basic-auth password); public proxy when the key is not set
+      GOPROXY: ${{ secrets.ECHO_LIBRARIES_ACCESS_KEY != '' && format('https://:{0}@golang.echohq.com', secrets.ECHO_LIBRARIES_ACCESS_KEY) || 'https://proxy.golang.org,direct' }}
     steps:
       - name: Install Harden Runner
         uses: checkmarx/harden-runner-action@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
@@ -210,14 +212,14 @@ jobs:
       # bash 3.2 compatible (macOS runner).
       - name: Check secrets
         env:
-          MACOS: ${{ inputs.macos }}
+          SIGN_MACOS: ${{ inputs.macos && !inputs.dev }}
           SECRET_MANAGER_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
           SECRET_MANAGER_AWS_REGION: ${{ secrets.SECRET_MANAGER_AWS_REGION }}
           SECRET_MANAGER_SECRET_NAME: ${{ secrets.SECRET_MANAGER_SECRET_NAME }}
         run: |
           set -euo pipefail
           failed=false
-          if [ "$MACOS" = "true" ]; then
+          if [ "$SIGN_MACOS" = "true" ]; then
             for name in SECRET_MANAGER_ROLE_ARN SECRET_MANAGER_AWS_REGION SECRET_MANAGER_SECRET_NAME; do
               if [ -z "${!name}" ]; then
                 echo "::error::macos requires ${name} (Apple signing secrets)."
@@ -239,36 +241,18 @@ jobs:
           go-version-file: go.mod
           cache: false     # no build cache in a release job
 
-      - name: Configure Go proxy credentials (GOAUTH)
-        if: env.HAS_ECHO_KEY == 'true'
-        env:
-          ECHO_KEY: ${{ secrets.ECHO_LIBRARIES_ACCESS_KEY }}
-        run: |
-          set -euo pipefail
-          umask 077
-          dir="${RUNNER_TEMP}/goauth"
-          mkdir -p "$dir"
-          # HTTP Basic auth with an empty username and the access key as the password, served to the
-          # go command through a GOAUTH helper instead of being embedded in the GOPROXY URL.
-          b64="$(printf ':%s' "$ECHO_KEY" | base64 | tr -d '\n')"
-          echo "::add-mask::${b64}"
-          printf 'https://golang.echohq.com\n\nAuthorization: Basic %s\n\n' "$b64" > "${dir}/credentials"
-          printf '#!/bin/sh\ncat "%s"\n' "${dir}/credentials" > "${dir}/goauth.sh"
-          chmod 700 "${dir}/goauth.sh"
-          echo "GOAUTH=command ${dir}/goauth.sh" >> "$GITHUB_ENV"
-
       - name: Configure AWS Credentials for Secrets Manager
-        if: inputs.macos
+        if: inputs.macos && !inputs.dev
         uses: step-security/configure-aws-credentials@169c21e4c75dca522fb69a37bfdb5d8d634b9da4 # v6.3.0
         with:
           role-to-assume: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
           aws-region: ${{ secrets.SECRET_MANAGER_AWS_REGION }}
-          role-session-name: release-build-secrets
+          role-session-name: release-secrets-fetch
 
       # Exports the JSON keys as env vars: APPLE_DEVELOPER_CERTIFICATE_P12_BASE64,
       # APPLE_DEVELOPER_CERTIFICATE_PASSWORD, AC_USER, AC_PASSWORD (used by gon)
       - name: Fetch secrets from AWS Secrets Manager
-        if: inputs.macos
+        if: inputs.macos && !inputs.dev
         uses: step-security/aws-secretsmanager-get-secrets@102b6b2a2528747bcc321bb99ef326d8be7ef58f # v3.0.1
         with:
           secret-ids: |
@@ -276,14 +260,14 @@ jobs:
           parse-json-secrets: true
 
       - name: Import code-signing certificate
-        if: inputs.macos
+        if: inputs.macos && !inputs.dev
         uses: Apple-Actions/import-codesign-certs@253ddeeac23f2bdad1646faac5c8c2832e800071 # v1
         with:
           p12-file-base64: ${{ env.APPLE_DEVELOPER_CERTIFICATE_P12_BASE64 }}
           p12-password: ${{ env.APPLE_DEVELOPER_CERTIFICATE_PASSWORD }}
 
       - name: Install gon and envsubst
-        if: inputs.macos
+        if: inputs.macos && !inputs.dev
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_UPGRADE: "1"
@@ -331,10 +315,10 @@ jobs:
           RELEASE_BUILD_LINUX: ${{ inputs.linux }}
           RELEASE_BUILD_WINDOWS: ${{ inputs.windows }}
           RELEASE_BUILD_DARWIN: ${{ inputs.macos }}
-          RELEASE_SIGN_MACOS: ${{ inputs.macos }}
+          RELEASE_SIGN_MACOS: ${{ inputs.macos && !inputs.dev }}
 
       - name: Verify macOS signature
-        if: inputs.macos
+        if: inputs.macos && !inputs.dev
         run: |
           set -euo pipefail
           bin="$(jq -r '.[] | select(.type == "Binary" and .name == "cxscanremediate_darwin_all") | .path' dist/artifacts.json | head -n 1)"
@@ -374,7 +358,8 @@ jobs:
           retention-days: 7
 
   draft-release:
-    name: Draft GitHub release
+    # Non-dev: draft with the signed build manifest, published by go-release-publish.yml. Dev: published here.
+    name: GitHub release
     needs: [preflight, build]
     if: inputs.create_release
     runs-on: ${{ inputs.linux_runner }}
@@ -382,7 +367,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write      # gh release create
-      id-token: write      # AWS OIDC for Secrets Manager (Cosign key for the build manifest)
+      id-token: write      # AWS OIDC for Secrets Manager (Cosign key for the build manifest; non-dev only)
     outputs:
       created: ${{ steps.create.outputs.created }}
       release_url: ${{ steps.create.outputs.url }}
@@ -394,6 +379,7 @@ jobs:
           api-key: ${{ secrets.STEP_SECURITY_API_KEY }}
 
       - name: Check secrets
+        if: ${{ !inputs.dev }}
         env:
           HAS_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN != '' }}
           HAS_AWS_REGION: ${{ secrets.SECRET_MANAGER_AWS_REGION != '' }}
@@ -418,14 +404,15 @@ jobs:
       - name: Stage release assets
         env:
           EXTRA_ASSETS: ${{ inputs.extra_assets }}
+          DEV: ${{ inputs.dev }}
         run: |
           set -euo pipefail
           # Stage under the asset names (raw binaries share their path with the build output).
-          # checksums.txt is generated at publish, so it is never attached here.
+          # Non-dev: Windows binaries become unsigned-<name> drop-offs and checksums.txt is generated at publish.
           stage="${RUNNER_TEMP}/assets"
           mkdir -p "$stage"
           while IFS=$'\t' read -r type goos name path; do
-            if [ "$type" = "Binary" ] && [ "$goos" = "windows" ]; then
+            if [ "$type" = "Binary" ] && [ "$goos" = "windows" ] && [ "$DEV" != "true" ]; then
               name="unsigned-${name}"
             fi
             cp "$path" "${stage}/${name}"
@@ -441,20 +428,32 @@ jobs:
             [ -f "$f" ] || { echo "::error::extra asset not found: $f"; exit 1; }
             cp "$f" "${stage}/"
           done
-          # Names go into build-manifest.txt, which publish parses line by line
+          # Names go into build-manifest.txt / checksums.txt and the step summary
           if ls -A "$stage" | grep -qvE '^[A-Za-z0-9._-]+$'; then
             echo "::error::A staged asset name has characters outside [A-Za-z0-9._-]"
             exit 1
           fi
 
+      # Dev only. Covers every asset, extra assets included ("<hash>  <name>", the format go-release-docker.yml expects)
+      - name: Write checksums.txt
+        if: inputs.dev
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/assets"
+          (cd "$stage" && sha256sum --text -- *) > "${RUNNER_TEMP}/checksums.txt"
+          mv "${RUNNER_TEMP}/checksums.txt" "$stage/"
+          cat "$stage/checksums.txt"
+
       - name: Configure AWS Credentials for Secrets Manager
+        if: ${{ !inputs.dev }}
         uses: step-security/configure-aws-credentials@169c21e4c75dca522fb69a37bfdb5d8d634b9da4 # v6.3.0
         with:
           role-to-assume: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
           aws-region: ${{ secrets.SECRET_MANAGER_AWS_REGION }}
-          role-session-name: release-build-manifest
+          role-session-name: release-secrets-fetch
 
       - name: Fetch Cosign keys from AWS Secrets Manager
+        if: ${{ !inputs.dev }}
         uses: step-security/aws-secretsmanager-get-secrets@102b6b2a2528747bcc321bb99ef326d8be7ef58f # v3.0.1
         with:
           secret-ids: |
@@ -463,11 +462,13 @@ jobs:
             COSIGN_PASSWORD,cosign/password
 
       - name: Install Cosign
+        if: ${{ !inputs.dev }}
         uses: step-security/cosign-installer@8c02650536457a1c912424ab6cb9734aa3eceb56 # v4.1.1
 
-      # Signed before the draft exists, so publish can refuse any asset replaced or added later and a dev build
-      # (which may come from any ref) published as a release. --use-signing-config=false: see the publish workflow.
+      # Non-dev only. Signed before the draft exists, so publish can refuse any asset replaced or added later.
+      # --use-signing-config=false keeps the detached signature (cosign v3 otherwise only writes a bundle).
       - name: Write and sign build manifest
+        if: ${{ !inputs.dev }}
         env:
           TAG: ${{ inputs.tag }}
           DEV: ${{ inputs.dev }}
@@ -488,7 +489,10 @@ jobs:
           cosign verify-blob --key "$pub" --signature "${m}.sig" "$m"
           mv "$m" "${m}.sig" "$stage/"
 
-      - name: Create draft release
+      # Created as a draft with every asset attached (immutable releases take no assets once published); a dev
+      # release is then published here as a prerelease that is never `latest`. created=true is written first,
+      # so cleanup also removes a draft left by a partial create or a failed un-draft.
+      - name: Create release
         id: create
         env:
           GH_TOKEN: ${{ github.token }}
@@ -508,13 +512,21 @@ jobs:
           stage="${RUNNER_TEMP}/assets"
           assets=("$stage"/*)
 
-          args=("$TAG" "${assets[@]}" --draft --target "$RELEASE_SHA" --title "${TITLE_PREFIX} ${TAG}" --generate-notes)
-          [ "$DEV" = "true" ] && args+=(--prerelease)
-          gh release create "${args[@]}"
           echo "created=true" >> "$GITHUB_OUTPUT"
+          gh release create "$TAG" "${assets[@]}" --draft --target "$RELEASE_SHA" --title "${TITLE_PREFIX} ${TAG}" --generate-notes
+          if [ "$DEV" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          fi
           url="$(gh release view "$TAG" --json url -q .url)"
           echo "url=${url}" >> "$GITHUB_OUTPUT"
 
+          if [ "$DEV" = "true" ]; then
+            {
+              echo "### Dev prerelease published (unsigned, not latest): ${url}"
+              for a in "${assets[@]}"; do echo "- \`${a##*/}\`"; done
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           {
             echo "### Draft release created: ${url}"
             for a in "${assets[@]}"; do echo "- \`${a##*/}\`"; done
@@ -530,18 +542,25 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
-  docker-only:
-    name: Docker image (no release)
-    needs: [preflight, build]
-    if: inputs.docker && !inputs.create_release
+  # Docker-only runs, and dev runs with a release (after it is published). Non-dev releases push at publish.
+  # Binaries come from this run's dist artifact, the same bytes as the release assets.
+  docker:
+    name: Docker image
+    needs: [preflight, build, draft-release]
+    # draft-release is skipped without create_release, and a skipped need would skip this job
+    if: >-
+      !cancelled() && inputs.docker && (inputs.dev || !inputs.create_release) &&
+      needs.build.result == 'success' &&
+      (needs.draft-release.result == 'success' || needs.draft-release.result == 'skipped')
     permissions:
       contents: read       # checkout in the called workflow
-      id-token: write      # Docker Hub OIDC + AWS OIDC (Cosign keys)
+      id-token: write      # Docker Hub OIDC + AWS OIDC (Cosign keys, non-dev only)
     uses: ./.github/workflows/go-release-docker.yml # zizmor: ignore[self-repository] local reusable workflow; becomes a pinned ref when moved to plugins-release-workflow
     with:
       tag: ${{ inputs.tag }}
       docker_image: ${{ inputs.docker_image }}
       push_latest: ${{ !inputs.dev }}
+      sign: ${{ !inputs.dev }}
       binaries_from: artifact
       dockerhub_username: ${{ inputs.dockerhub_username }}
       linux_runner: ${{ inputs.linux_runner }}
@@ -551,7 +570,7 @@ jobs:
 
   cleanup:
     name: Delete draft release on failure
-    needs: [build, draft-release, docker-only]
+    needs: [build, draft-release, docker]
     if: >-
       always() &&
       needs.draft-release.outputs.created == 'true' &&

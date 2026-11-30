@@ -1,7 +1,7 @@
 name: Publish
 
-# Stage 2: after DevOps has signed the Windows binaries, verifies them, signs checksums.txt, publishes the
-# draft release and optionally pushes the Docker image. See docs/RELEASING.md.
+# Stage 2 (non-dev releases only): after DevOps has signed the Windows binaries, verifies the draft and them,
+# publishes the draft release and optionally pushes the Docker image. See docs/RELEASING.md.
 
 on:
   workflow_dispatch:
@@ -14,10 +14,6 @@ on:
         description: "Push the Docker image from the published release"
         type: boolean
         default: false
-      dev:
-        description: "Test run: prerelease, never latest, may start from any ref"
-        type: boolean
-        default: true
 
 permissions: {}            # workflow default — deny all
 
@@ -36,7 +32,6 @@ jobs:
     with:
       tag: ${{ inputs.tag }}
       docker: ${{ inputs.docker }}
-      dev: ${{ inputs.dev }}
       docker_image: checkmarx/cx-scan-remediate
       dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
     secrets: inherit # zizmor: ignore[secrets-inherit] first-party reusable workflow in this repository

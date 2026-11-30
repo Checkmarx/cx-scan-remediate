@@ -1,7 +1,8 @@
 name: Release
 
 # Stage 1: builds and signs the binaries and creates a DRAFT release (Windows .exe attached as unsigned-*
-# for DevOps to sign). Run "Publish" afterwards. See docs/RELEASING.md.
+# for DevOps to sign). Run "Publish" afterwards. With dev on (the default) nothing is signed and the release is
+# published by this run as a prerelease, never latest; no Publish run. See docs/RELEASING.md.
 
 on:
   workflow_dispatch:
@@ -19,19 +20,19 @@ on:
         type: boolean
         default: true
       macos:
-        description: "Build macOS (signed and notarized)"
+        description: "Build macOS (signed and notarized unless dev)"
         type: boolean
         default: true
       create_release:
-        description: "Create a draft GitHub release with the built assets"
+        description: "Create a GitHub release with the built assets (a draft unless dev)"
         type: boolean
         default: true
       docker:
-        description: "Docker image (pushed at publish; pushed by this run if create_release is off)"
+        description: "Docker image (non-dev release: pushed at publish; dev or create_release off: pushed by this run)"
         type: boolean
         default: false
       dev:
-        description: "Test run: prerelease, no Docker latest, may start from any ref"
+        description: "Test run: unsigned, published here as a prerelease (never latest), may start from any ref"
         type: boolean
         default: true
 

@@ -1,7 +1,7 @@
 name: Go release - Docker
 
 # Reusable: builds a multi-arch (linux/amd64, linux/arm64) image from prebuilt Linux binaries, pushes it to
-# Docker Hub and signs it with Cosign by digest. Binaries come from the published GitHub release
+# Docker Hub and, unless sign is false (dev runs), signs it with Cosign by digest. Binaries come from the published GitHub release
 # (binaries_from: release, verified against checksums.txt) or from the `dist` artifact of the calling run
 # (binaries_from: artifact). The Dockerfile expects cxscanremediate-amd64 / cxscanremediate-arm64 in its context.
 
@@ -20,6 +20,11 @@ on:
         description: "Also push the `latest` tag"
         required: false
         default: false
+        type: boolean
+      sign:
+        description: "Sign the image with Cosign (false for dev runs, which also never push `latest`)"
+        required: false
+        default: true
         type: boolean
       binaries_from:
         description: "Where the Linux binaries come from: release | artifact"
@@ -79,6 +84,8 @@ jobs:
       - name: Check inputs and secrets
         env:
           BINARIES_FROM: ${{ inputs.binaries_from }}
+          SIGN: ${{ inputs.sign }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
           DOCKERHUB_USERNAME: ${{ inputs.dockerhub_username }}
           HAS_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN != '' }}
           HAS_AWS_REGION: ${{ secrets.SECRET_MANAGER_AWS_REGION != '' }}
@@ -91,8 +98,12 @@ jobs:
             *) errors+=("binaries_from must be 'release' or 'artifact', got '${BINARIES_FROM}'.") ;;
           esac
           [ -n "$DOCKERHUB_USERNAME" ]           || errors+=("docker requires dockerhub_username.")
-          [ "$HAS_ROLE_ARN" = "true" ]          || errors+=("docker requires SECRET_MANAGER_ROLE_ARN (Cosign keys).")
-          [ "$HAS_AWS_REGION" = "true" ]        || errors+=("docker requires SECRET_MANAGER_AWS_REGION (Cosign keys).")
+          if [ "$SIGN" = "true" ]; then
+            [ "$HAS_ROLE_ARN" = "true" ]   || errors+=("docker requires SECRET_MANAGER_ROLE_ARN (Cosign keys).")
+            [ "$HAS_AWS_REGION" = "true" ] || errors+=("docker requires SECRET_MANAGER_AWS_REGION (Cosign keys).")
+          elif [ "$PUSH_LATEST" = "true" ]; then
+            errors+=("push_latest requires sign: an unsigned image never becomes latest.")
+          fi
           [ "$HAS_OIDC_CONNECTIONID" = "true" ] || errors+=("docker requires DOCKERHUB_OIDC_CONNECTIONID.")
           if [ "${#errors[@]}" -gt 0 ]; then
             printf '::error::%s\n' "${errors[@]}"
@@ -158,13 +169,15 @@ jobs:
           echo "context=${ctx}" >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS Credentials for Secrets Manager
+        if: inputs.sign
         uses: step-security/configure-aws-credentials@169c21e4c75dca522fb69a37bfdb5d8d634b9da4 # v6.3.0
         with:
           role-to-assume: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
           aws-region: ${{ secrets.SECRET_MANAGER_AWS_REGION }}
-          role-session-name: release-cosign-secrets
+          role-session-name: release-secrets-fetch
 
       - name: Fetch Cosign keys from AWS Secrets Manager
+        if: inputs.sign
         uses: step-security/aws-secretsmanager-get-secrets@102b6b2a2528747bcc321bb99ef326d8be7ef58f # v3.0.1
         with:
           secret-ids: |
@@ -174,6 +187,7 @@ jobs:
 
       # Checked before pushing, so a bad key never leaves an unsigned image behind
       - name: Validate Cosign keys
+        if: inputs.sign
         run: |
           set -euo pipefail
           tmp_key="$(mktemp)"; tmp_pub="$(mktemp)"
@@ -191,6 +205,7 @@ jobs:
           echo "Cosign keys look structurally valid."
 
       - name: Install Cosign
+        if: inputs.sign
         uses: step-security/cosign-installer@8c02650536457a1c912424ab6cb9734aa3eceb56 # v4.1.1
 
       - name: Set up Docker Buildx
@@ -231,6 +246,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Sign and verify image with Cosign
+        if: inputs.sign
         env:
           IMAGE: ${{ inputs.docker_image }}
           DIGEST: ${{ steps.push.outputs.digest }}

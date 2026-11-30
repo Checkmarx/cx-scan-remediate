@@ -1,13 +1,13 @@
 name: Go release - publish
 
-# Reusable stage 2 of a release: publishes the draft created by go-release-build.yml. The draft's
-# build-manifest.txt must verify against the Secrets Manager Cosign key, be for this tag (and not a dev build
-# unless dev), and list every draft asset with its SHA-256; it stays on the release. Each Windows
-# drop-off (unsigned-<name>.exe) must have a matching signed-<name>.exe uploaded by DevOps; it is checked
-# (Authenticode chain, signer subject, and that it is the same build once the signature is removed) and
-# published as <name>.exe. checksums.txt is regenerated over every asset and signed with Cosign. Then the
-# draft is published and, optionally, the Docker image is pushed from the published Linux binaries.
-# Re-running on an already published release skips straight to Docker.
+# Reusable stage 2 of a non-dev release (dev runs are published by go-release-build.yml and never reach
+# here): publishes the draft created by go-release-build.yml. The draft's build-manifest.txt must verify
+# against the Secrets Manager Cosign key, be for this tag, not be a dev build, and list every draft asset with
+# its SHA-256; it stays on the release. Each Windows drop-off (unsigned-<name>.exe) must have a matching
+# signed-<name>.exe uploaded by DevOps; it is checked (Authenticode chain, signer subject, and that it is the
+# same build once the signature is removed) and published as <name>.exe. checksums.txt is regenerated over
+# every asset. Then the draft is published and, optionally, the Docker image is pushed (and Cosign-signed)
+# from the published Linux binaries. Re-running on an already published release skips straight to Docker.
 
 on:
   workflow_call:
@@ -20,11 +20,6 @@ on:
         description: "Push the Docker image from the published release"
         required: false
         default: false
-        type: boolean
-      dev:
-        description: "Test run: prerelease, never `latest` (GitHub or Docker), may start from any ref"
-        required: false
-        default: true
         type: boolean
       docker_image:
         required: false
@@ -76,7 +71,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write      # download, upload and delete assets; publish the draft
-      id-token: write      # AWS OIDC for Secrets Manager (Cosign keys)
+      id-token: write      # AWS OIDC for Secrets Manager (Cosign public key)
     outputs:
       already_published: ${{ steps.state.outputs.already_published }}
       release_url: ${{ steps.publish.outputs.url || steps.state.outputs.url }}
@@ -96,7 +91,6 @@ jobs:
           REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           TAG: ${{ inputs.tag }}
-          DEV: ${{ inputs.dev }}
           DOCKER: ${{ inputs.docker }}
           DOCKER_IMAGE: ${{ inputs.docker_image }}
           DOCKERHUB_USERNAME: ${{ inputs.dockerhub_username }}
@@ -106,8 +100,8 @@ jobs:
         run: |
           set -euo pipefail
           errors=()
-          if [ "$DEV" != "true" ] && [ "$REF" != "refs/heads/${DEFAULT_BRANCH}" ]; then
-            errors+=("Non-dev releases must be published from the default branch (refs/heads/${DEFAULT_BRANCH}), not ${REF}. Use dev: true for test runs.")
+          if [ "$REF" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            errors+=("Releases must be published from the default branch (refs/heads/${DEFAULT_BRANCH}), not ${REF}.")
           fi
           # An empty subject would match any signer
           [ -n "$SIGNER_SUBJECT" ] || errors+=("windows_signer_subject must not be empty.")
@@ -136,10 +130,10 @@ jobs:
                 || errors+=("docker requires ${a} on release ${TAG}.")
             done
           fi
-          # A draft's dev flag is checked against its signed build manifest later. On an already published
-          # release a dev build is a prerelease, and a non-dev re-run must not give it Docker `latest`.
-          if [ "$is_draft" = "false" ] && [ "$DEV" != "true" ] && [ "$is_prerelease" = "true" ]; then
-            errors+=("Release ${TAG} is a published prerelease (a dev build); re-run with dev: true")
+          # A draft's dev flag is checked against its signed build manifest later. A published prerelease is a
+          # dev build (published by the build run, from any ref): never push or sign its image here.
+          if [ "$is_draft" = "false" ] && [ "$is_prerelease" = "true" ]; then
+            errors+=("Release ${TAG} is a published prerelease (a dev build); Publish is for non-dev releases only")
           fi
           if [ "${#errors[@]}" -gt 0 ]; then
             printf '::error::%s\n' "${errors[@]}"
@@ -159,35 +153,29 @@ jobs:
         with:
           role-to-assume: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
           aws-region: ${{ secrets.SECRET_MANAGER_AWS_REGION }}
-          role-session-name: release-publish-cosign
+          role-session-name: release-secrets-fetch
 
-      - name: Fetch Cosign keys from AWS Secrets Manager
+      # Publish only verifies the build manifest, so it needs the public key alone
+      - name: Fetch Cosign public key from AWS Secrets Manager
         if: steps.state.outputs.already_published == 'false'
         uses: step-security/aws-secretsmanager-get-secrets@102b6b2a2528747bcc321bb99ef326d8be7ef58f # v3.0.1
         with:
           secret-ids: |
-            COSIGN_PRIVATE_KEY,cosign/private_key
             COSIGN_PUBLIC_KEY,cosign/public_key
-            COSIGN_PASSWORD,cosign/password
 
       # Checked before the release is touched
-      - name: Validate Cosign keys
+      - name: Validate Cosign public key
         if: steps.state.outputs.already_published == 'false'
         run: |
           set -euo pipefail
-          tmp_key="$(mktemp)"; tmp_pub="$(mktemp)"
-          trap 'rm -f "${tmp_key}" "${tmp_pub}"' EXIT
-          printf '%s' "${COSIGN_PRIVATE_KEY}" > "${tmp_key}"
-          printf '%s' "${COSIGN_PUBLIC_KEY}"  > "${tmp_pub}"
-          grep -q "BEGIN ENCRYPTED SIGSTORE PRIVATE KEY" "${tmp_key}" \
-            || { echo "::error::COSIGN_PRIVATE_KEY is not a Sigstore private key PEM"; exit 1; }
+          tmp_pub="$(mktemp)"
+          trap 'rm -f "${tmp_pub}"' EXIT
+          printf '%s' "${COSIGN_PUBLIC_KEY}" > "${tmp_pub}"
           grep -q "BEGIN PUBLIC KEY" "${tmp_pub}" \
             || { echo "::error::COSIGN_PUBLIC_KEY is not a public key PEM"; exit 1; }
-          [ "$(wc -l < "${tmp_key}")" -ge 2 ] \
-            || { echo "::error::COSIGN_PRIVATE_KEY has no line breaks after decoding"; exit 1; }
           [ "$(wc -l < "${tmp_pub}")" -ge 2 ] \
             || { echo "::error::COSIGN_PUBLIC_KEY has no line breaks after decoding"; exit 1; }
-          echo "Cosign keys look structurally valid."
+          echo "Cosign public key looks structurally valid."
 
       - name: Install Cosign
         if: steps.state.outputs.already_published == 'false'
@@ -219,15 +207,15 @@ jobs:
           fi
 
       # The draft must be exactly what the build signed: build-manifest.txt verifies against the Secrets Manager
-      # key (never the draft's own cosign.pub), is for this tag and, unless dev, not a dev build. Every draft
-      # asset must be listed with a matching SHA-256 and every listed asset present. Exceptions, checked by later
-      # steps: signed-* (Authenticode), and leftovers of an earlier publish run that failed after uploading
-      # (checksums.txt, checksums.txt.sig, cosign.pub, X.exe, and unsigned-X.exe once removed).
+      # key (never a key on the draft), is for this tag and not a dev build (dev never makes drafts, so dev=true
+      # means tampering). Every draft asset must be listed with a matching SHA-256 and every listed asset
+      # present. Exceptions: signed-* (checked by Authenticode later), and leftovers of an earlier publish run
+      # that failed after uploading: checksums.txt (regenerated) and X.exe next to its unsigned-X.exe
+      # (replaced by the verified file).
       - name: Verify build manifest
         if: steps.state.outputs.already_published == 'false'
         env:
           TAG: ${{ inputs.tag }}
-          DEV: ${{ inputs.dev }}
           ASSETS_DIR: ${{ runner.temp }}/release-assets
         run: |
           set -euo pipefail
@@ -251,9 +239,9 @@ jobs:
             echo "::error::${m} is not for ${TAG}"
             exit 1
           fi
-          # A dev build may come from any ref, so it must never be published (or tagged in Docker) as latest
-          if [ "$DEV" != "true" ] && [ "$(sed -n 's/^dev=//p' "$m")" != "false" ]; then
-            echo "::error::${TAG} is a dev build (${m}); publish it with dev: true"
+          # A dev build may come from any ref and is never a draft: a signed dev=true manifest here is tampering
+          if [ "$(sed -n 's/^dev=//p' "$m")" != "false" ]; then
+            echo "::error::${m} of ${TAG} is not a non-dev build (dev builds are never drafts); delete the draft and re-run Release"
             exit 1
           fi
           declare -A want=()
@@ -267,7 +255,7 @@ jobs:
                 || { echo "::error::${f} does not match ${m}; it was changed after the build"; failed=true; }
             else
               case "$f" in
-                checksums.txt|checksums.txt.sig|cosign.pub) ;;
+                checksums.txt) ;;
                 *) [ -n "${want["unsigned-${f}"]+set}" ] \
                      || { echo "::error::${f} is not in ${m}; delete it from the draft"; failed=true; } ;;
               esac
@@ -275,19 +263,20 @@ jobs:
           done
           for n in "${!want[@]}"; do
             [ -f "$n" ] && continue
-            [[ "$n" == unsigned-* ]] && [ -f "${n#unsigned-}" ] && continue
-            echo "::error::${n} (listed in ${m}) is missing from the draft"
+            if [[ "$n" == unsigned-* ]] && [ -f "${n#unsigned-}" ]; then
+              # An earlier run uploaded X.exe and removed the drop-offs; nothing signed proves X.exe is this build
+              echo "::error::${n} is missing (removed by an earlier Publish run). Delete ${n#unsigned-} from the draft, re-upload ${n} (from the Release run's dist artifact; it must match ${m}) and signed-${n#unsigned-}, then re-run Publish"
+            else
+              echo "::error::${n} (listed in ${m}) is missing from the draft"
+            fi
             failed=true
           done
           [ "$failed" = "false" ]
           echo "Draft assets match ${m}."
 
-      # Any .exe other than the drop-offs and the X.exe of a present unsigned-X.exe is unverified. The only
-      # one accepted is a leftover of an earlier publish run of this build that failed after uploading: it must
-      # be listed in the draft's checksums.txt, whose signature checks out against the Secrets Manager key (never
-      # the draft's own cosign.pub). Against replay of another release's signed checksums.txt, that file must list
-      # exactly this build's assets (build-manifest.txt, with unsigned-X.exe as X.exe, plus the manifest files),
-      # each matching the draft.
+      # Any .exe other than the drop-offs and the X.exe of a present unsigned-X.exe is unverified and refused.
+      # No signed anchor covers a signed X.exe left by an earlier run (the build manifest lists only the unsigned
+      # bytes), so recovery is re-uploading the drop-offs. A second check after "Verify build manifest".
       - name: Check for unverified Windows binaries
         if: steps.state.outputs.already_published == 'false'
         env:
@@ -297,35 +286,12 @@ jobs:
           set -euo pipefail
           shopt -s nullglob nocaseglob
           cd "$ASSETS_DIR"
-          stray=()
+          failed=false
           for f in *.exe; do
             case "$f" in unsigned-*|signed-*) continue ;; esac
-            [ -f "unsigned-${f}" ] || stray+=("$f")
-          done
-          [ "${#stray[@]}" -eq 0 ] && exit 0
-          pub="$(mktemp)"; trap 'rm -f "$pub"' EXIT
-          printf '%s\n' "${COSIGN_PUBLIC_KEY}" > "$pub"
-          trusted=false
-          if [ -f checksums.txt ] && [ -f checksums.txt.sig ] \
-            && cosign verify-blob --key "$pub" --signature checksums.txt.sig checksums.txt; then
-            exp="$( { awk '/^[0-9a-f]{64}  / {n = $2; sub(/^unsigned-/, "", n); print n}' build-manifest.txt
-                      printf '%s\n' build-manifest.txt build-manifest.txt.sig; } | sort)"
-            if [ "$(awk '{print $2}' checksums.txt | sort)" = "$exp" ] \
-              && sha256sum --quiet --strict -c checksums.txt > /dev/null 2>&1; then
-              trusted=true
-            else
-              echo "::error::checksums.txt is signed but is not from a publish run of this build"
-            fi
-          fi
-          failed=false
-          for f in "${stray[@]}"; do
-            listed="$(awk -v f="$f" '$2 == f {print $1}' checksums.txt 2>/dev/null || true)"
-            if [ "$trusted" = "true" ] && [ -n "$listed" ] && [ "$listed" = "$(sha256sum < "$f" | cut -d' ' -f1)" ]; then
-              echo "${f}: accepted, matches the signed checksums.txt of an earlier publish run"
-            else
-              echo "::error::${f} has no unsigned-${f} drop-off and is not covered by a valid signed checksums.txt; delete it and re-upload unsigned-${f} and signed-${f} to the draft release ${TAG}"
-              failed=true
-            fi
+            [ -f "unsigned-${f}" ] && continue
+            echo "::error::${f} has no unsigned-${f} drop-off; delete it and re-upload unsigned-${f} and signed-${f} to the draft release ${TAG}"
+            failed=true
           done
           [ "$failed" = "false" ]
 
@@ -397,27 +363,13 @@ jobs:
           files=()
           for f in *; do
             case "$f" in
-              unsigned-*|signed-*|checksums.txt*|cosign.pub) ;;
+              unsigned-*|signed-*|checksums.txt) ;;
               *) files+=("$f") ;;
             esac
           done
           [ "${#files[@]}" -gt 0 ] || { echo "::error::No release assets to checksum"; exit 1; }
           sha256sum --text -- "${files[@]}" > checksums.txt # "<hash>  <name>", the format go-release-docker.yml expects
           cat checksums.txt
-
-      # --use-signing-config=false: with cosign v3 defaults sign-blob only writes a bundle and ignores
-      # --output-signature; this keeps the detached signature (the entry still goes to Rekor).
-      - name: Sign checksums.txt with Cosign
-        if: steps.state.outputs.already_published == 'false'
-        env:
-          ASSETS_DIR: ${{ runner.temp }}/release-assets
-        run: |
-          set -euo pipefail
-          cd "$ASSETS_DIR"
-          cosign sign-blob --yes --use-signing-config=false --key env://COSIGN_PRIVATE_KEY \
-            --output-signature checksums.txt.sig checksums.txt
-          printf '%s\n' "${COSIGN_PUBLIC_KEY}" > cosign.pub
-          cosign verify-blob --key cosign.pub --signature checksums.txt.sig checksums.txt
 
       - name: Upload signed files and remove drop-offs
         if: steps.state.outputs.already_published == 'false'
@@ -432,7 +384,7 @@ jobs:
           cd "$ASSETS_DIR"
           upload=()
           for unsigned in unsigned-*.exe; do upload+=("${unsigned#unsigned-}"); done
-          upload+=(checksums.txt checksums.txt.sig cosign.pub)
+          upload+=(checksums.txt)
           gh release upload "$TAG" "${upload[@]}" --clobber
           names="$(gh release view "$TAG" --json assets -q '.assets[].name')"
           while IFS= read -r a; do
@@ -450,7 +402,7 @@ jobs:
           ASSETS_DIR: ${{ runner.temp }}/release-assets
         run: |
           set -euo pipefail
-          expected="$( { awk '{print $2}' "${ASSETS_DIR}/checksums.txt"; printf '%s\n' checksums.txt checksums.txt.sig cosign.pub; } | sort)"
+          expected="$( { awk '{print $2}' "${ASSETS_DIR}/checksums.txt"; echo checksums.txt; } | sort)"
           actual="$(gh release view "$TAG" --json assets -q '.assets[].name' | sort)"
           # Names are echoed below, so refuse anything that could be read as a workflow command
           if grep -qvE '^[A-Za-z0-9._-]+$' <<< "$actual"; then
@@ -462,7 +414,7 @@ jobs:
             comm -23 <(echo "$expected") <(echo "$actual") | sed 's/^/::error::Missing asset on release: /'
             exit 1
           fi
-          echo "Assets match checksums.txt plus checksums.txt.sig and cosign.pub."
+          echo "Assets match checksums.txt."
 
       - name: Publish release
         id: publish
@@ -471,36 +423,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
-          DEV: ${{ inputs.dev }}
         run: |
           set -euo pipefail
           args=("$TAG" --draft=false)
           is_latest=false
-          if [ "$DEV" = "true" ]; then
-            args+=(--prerelease --latest=false)
+          # A tag below the current latest (e.g. a patch of an older line) must not take `latest`, on GitHub
+          # or Docker. Semver order via sort -V: no leading v, and "-" as "~" so 1.2.0-rc.1 sorts before 1.2.0.
+          err="$(mktemp)"; trap 'rm -f "$err"' EXIT
+          if latest="$(gh api "repos/${GH_REPO}/releases/latest" -q .tag_name 2> "$err")"; then
+            lookup=ok
+          elif grep -q 'HTTP 404' "$err"; then
+            lookup=ok; latest=""   # no latest release yet
           else
-            # A tag below the current latest (e.g. a patch of an older line) must not take `latest`, on GitHub
-            # or Docker. Semver order via sort -V: no leading v, and "-" as "~" so 1.2.0-rc.1 sorts before 1.2.0.
-            err="$(mktemp)"; trap 'rm -f "$err"' EXIT
-            if latest="$(gh api "repos/${GH_REPO}/releases/latest" -q .tag_name 2> "$err")"; then
-              lookup=ok
-            elif grep -q 'HTTP 404' "$err"; then
-              lookup=ok; latest=""   # no latest release yet
-            else
-              lookup=failed
-            fi
-            ver() { local v="${1#v}"; echo "${v//-/\~}"; }
-            if [ "$lookup" = "failed" ]; then
-              echo "::warning::Could not look up the current latest release; publishing ${TAG} without marking it latest"
-              args+=(--latest=false)
-            elif [ -n "$latest" ] \
-              && [ "$(printf '%s\n%s\n' "$(ver "$latest")" "$(ver "$TAG")" | sort -V | tail -n 1)" != "$(ver "$TAG")" ]; then
-              echo "::warning::${TAG} is lower than the current latest release ${latest}; publishing it without marking it latest"
-              args+=(--latest=false)
-            else
-              args+=(--latest)
-              is_latest=true
-            fi
+            lookup=failed
+          fi
+          ver() { local v="${1#v}"; echo "${v//-/\~}"; }
+          if [ "$lookup" = "failed" ]; then
+            echo "::warning::Could not look up the current latest release; publishing ${TAG} without marking it latest"
+            args+=(--latest=false)
+          elif [ -n "$latest" ] \
+            && [ "$(printf '%s\n%s\n' "$(ver "$latest")" "$(ver "$TAG")" | sort -V | tail -n 1)" != "$(ver "$TAG")" ]; then
+            echo "::warning::${TAG} is lower than the current latest release ${latest}; publishing it without marking it latest"
+            args+=(--latest=false)
+          else
+            args+=(--latest)
+            is_latest=true
           fi
           gh release edit "${args[@]}"
           echo "is_latest=${is_latest}" >> "$GITHUB_OUTPUT"
@@ -536,7 +483,7 @@ jobs:
     with:
       tag: ${{ inputs.tag }}
       docker_image: ${{ inputs.docker_image }}
-      push_latest: ${{ !inputs.dev && needs.verify-and-publish.outputs.is_latest == 'true' }}
+      push_latest: ${{ needs.verify-and-publish.outputs.is_latest == 'true' }}
       binaries_from: release
       dockerhub_username: ${{ inputs.dockerhub_username }}
       linux_runner: ${{ inputs.linux_runner }}

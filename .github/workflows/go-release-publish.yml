@@ -78,6 +78,7 @@ jobs:
     outputs:
       already_published: ${{ steps.state.outputs.already_published }}
       release_url: ${{ steps.publish.outputs.url || steps.state.outputs.url }}
+      is_latest: ${{ steps.latest.outputs.is_latest }}
     steps:
       - name: Install Harden Runner
         uses: checkmarx/harden-runner-action@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
@@ -194,6 +195,49 @@ jobs:
           mkdir -p "$ASSETS_DIR"
           gh release download "$TAG" --dir "$ASSETS_DIR"
           ls -la "$ASSETS_DIR"
+          # Asset names end up in commands and log lines; the message is fixed so a crafted name is never echoed
+          if ls -A "$ASSETS_DIR" | grep -qvE '^[A-Za-z0-9._-]+$'; then
+            echo "::error::A draft asset name has characters outside [A-Za-z0-9._-]; rename or delete it"
+            exit 1
+          fi
+
+      # Any .exe other than the drop-offs and the X.exe of a present unsigned-X.exe is unverified. The only
+      # one accepted is a leftover of an earlier publish run that failed after uploading: it must be listed in
+      # the draft's checksums.txt, whose signature checks out against the Secrets Manager key (never the
+      # draft's own cosign.pub).
+      - name: Check for unverified Windows binaries
+        if: steps.state.outputs.already_published == 'false'
+        env:
+          TAG: ${{ inputs.tag }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob nocaseglob
+          cd "$ASSETS_DIR"
+          stray=()
+          for f in *.exe; do
+            case "$f" in unsigned-*|signed-*) continue ;; esac
+            [ -f "unsigned-${f}" ] || stray+=("$f")
+          done
+          [ "${#stray[@]}" -eq 0 ] && exit 0
+          pub="$(mktemp)"; trap 'rm -f "$pub"' EXIT
+          printf '%s\n' "${COSIGN_PUBLIC_KEY}" > "$pub"
+          trusted=false
+          if [ -f checksums.txt ] && [ -f checksums.txt.sig ] \
+            && cosign verify-blob --key "$pub" --signature checksums.txt.sig checksums.txt; then
+            trusted=true
+          fi
+          failed=false
+          for f in "${stray[@]}"; do
+            listed="$(awk -v f="$f" '$2 == f {print $1}' checksums.txt 2>/dev/null || true)"
+            if [ "$trusted" = "true" ] && [ -n "$listed" ] && [ "$listed" = "$(sha256sum < "$f" | cut -d' ' -f1)" ]; then
+              echo "${f}: accepted, matches the signed checksums.txt of an earlier publish run"
+            else
+              echo "::error::${f} has no unsigned-${f} drop-off and is not covered by a valid signed checksums.txt; delete it and re-upload unsigned-${f} and signed-${f} to the draft release ${TAG}"
+              failed=true
+            fi
+          done
+          [ "$failed" = "false" ]
 
       # Each unsigned-X.exe needs a signed-X.exe that chains to a trusted CA, is signed by the expected
       # subject and, with its signature removed, is byte-identical to unsigned-X.exe. It is renamed to X.exe.
@@ -224,7 +268,9 @@ jobs:
               exit 1
             fi
             echo "$out"
-            if ! grep -i 'Subject' <<< "$out" | grep -qiF -- "$SIGNER_SUBJECT"; then
+            # Only the signer's own certificate counts, not the other certificates in the signature
+            signer="$(awk '/^Signer.s certificate:[[:space:]]*$/ {f = 1; next} f && /^[[:space:]]*Subject:/ {print; exit}' <<< "$out")"
+            if ! grep -qiF -- "$SIGNER_SUBJECT" <<< "$signer"; then
               echo "::error::Signer subject does not contain '${SIGNER_SUBJECT}' (${signed})"
               exit 1
             fi
@@ -291,11 +337,11 @@ jobs:
           upload+=(checksums.txt checksums.txt.sig cosign.pub)
           gh release upload "$TAG" "${upload[@]}" --clobber
           names="$(gh release view "$TAG" --json assets -q '.assets[].name')"
-          for a in $names; do
+          while IFS= read -r a; do
             case "$a" in
               unsigned-*|signed-*) gh release delete-asset "$TAG" "$a" --yes ;;
             esac
-          done
+          done <<< "$names"
 
       - name: Check final asset list
         if: steps.state.outputs.already_published == 'false'
@@ -308,6 +354,11 @@ jobs:
           set -euo pipefail
           expected="$( { awk '{print $2}' "${ASSETS_DIR}/checksums.txt"; printf '%s\n' checksums.txt checksums.txt.sig cosign.pub; } | sort)"
           actual="$(gh release view "$TAG" --json assets -q '.assets[].name' | sort)"
+          # Names are echoed below, so refuse anything that could be read as a workflow command
+          if grep -qvE '^[A-Za-z0-9._-]+$' <<< "$actual"; then
+            echo "::error::A release asset name has characters outside [A-Za-z0-9._-]; rename or delete it"
+            exit 1
+          fi
           if [ "$expected" != "$actual" ]; then
             comm -13 <(echo "$expected") <(echo "$actual") | sed 's/^/::error::Unexpected asset on release: /'
             comm -23 <(echo "$expected") <(echo "$actual") | sed 's/^/::error::Missing asset on release: /'
@@ -336,6 +387,18 @@ jobs:
           echo "url=${url}" >> "$GITHUB_OUTPUT"
           echo "### Published ${TAG}: ${url}" >> "$GITHUB_STEP_SUMMARY"
 
+      # Runs on both paths: a re-run on an older tag must not move Docker `latest` back to it
+      - name: Check whether the tag is the latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          latest="$(gh api "repos/${GH_REPO}/releases/latest" -q .tag_name 2>/dev/null || true)"
+          if [ "$latest" = "$TAG" ]; then echo "is_latest=true"; else echo "is_latest=false"; fi >> "$GITHUB_OUTPUT"
+
   docker:
     name: Docker image
     needs: verify-and-publish
@@ -347,7 +410,7 @@ jobs:
     with:
       tag: ${{ inputs.tag }}
       docker_image: ${{ inputs.docker_image }}
-      push_latest: ${{ !inputs.dev }}
+      push_latest: ${{ !inputs.dev && needs.verify-and-publish.outputs.is_latest == 'true' }}
       binaries_from: release
       dockerhub_username: ${{ inputs.dockerhub_username }}
       linux_runner: ${{ inputs.linux_runner }}

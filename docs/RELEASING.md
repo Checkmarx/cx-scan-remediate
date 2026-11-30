@@ -84,7 +84,8 @@ version pushes `<tag>` again and overwrites it.
 | Failure | State | Recovery |
 |---|---|---|
 | preflight | nothing created | fix inputs, re-run Release |
-| build / notarization / manifest signing | draft deleted by cleanup | re-run Release |
+| build / notarization | draft deleted by cleanup | re-run Release |
+| manifest signing (draft job) | nothing created (signed before the draft) | fix the Cosign secrets, re-run Release |
 | bad or wrong Windows file | draft unchanged | DevOps re-uploads `signed-*`, re-run Publish |
 | Publish failed before publishing | draft unchanged (or with the signed `.exe` already uploaded) | fix the cause, re-run Publish |
 | draft asset not matching `build-manifest.txt` | draft unchanged | restore the original asset (or delete the draft and re-run Release), re-run Publish |

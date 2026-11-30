@@ -108,7 +108,7 @@ overwrites it.
 | bad or wrong Windows file | draft unchanged | DevOps re-uploads `signed-*`, re-run Publish |
 | Publish failed before uploading | draft unchanged | fix the cause, re-run Publish |
 | Publish failed after uploading, drop-offs still on the draft | `.exe` already uploaded next to `unsigned-*` | fix the cause, re-run Publish (the `.exe` is replaced) |
-| Publish failed after removing the drop-offs (`unsigned-* is missing`) | `.exe` on the draft, no drop-offs | delete the `.exe` from the draft; re-upload `unsigned-cxscanremediate_windows_amd64.exe` from the Release run's `dist` artifact (kept 7 days; it must match `build-manifest.txt`) and DevOps' `signed-*` file; re-run Publish. After 7 days: delete the draft and re-run Release |
+| Publish failed after removing the drop-offs (`unsigned-* is missing`) | `.exe` on the draft, no drop-offs | download the `.exe` (it is the signed file), then delete it from the draft; re-upload it as `signed-cxscanremediate_windows_amd64.exe`, plus `unsigned-cxscanremediate_windows_amd64.exe` from the Release run's `dist` artifact (kept 7 days; it must match `build-manifest.txt`); re-run Publish. After 7 days: delete the draft and re-run Release |
 | draft asset not matching `build-manifest.txt` | draft unchanged | restore the original asset (or delete the draft and re-run Release), re-run Publish |
 | Docker (non-dev) | release published and final | re-run Publish with the same inputs (skips straight to Docker) |
 
@@ -122,10 +122,10 @@ sha256sum -c checksums.txt --ignore-missing
 
 Releases carry no Cosign signature for the files: the Windows binary is Authenticode-signed and the macOS
 binary is signed and notarized (non-dev releases). Non-dev Docker images are signed with Cosign; verify them
-with the Cosign public key (`cosign/public_key`, ask DevOps):
+with the Cosign public key (Secrets Manager `cosign/public_key`, ask DevOps for the PEM):
 
 ```sh
-cosign verify --key cosign.pub checkmarx/cx-scan-remediate:<tag>
+cosign verify --key <cosign-public-key.pem> checkmarx/cx-scan-remediate:<tag>
 ```
 
 Use cosign v3: the signatures are produced by cosign v3.0.5. Dev releases and dev images are unsigned.

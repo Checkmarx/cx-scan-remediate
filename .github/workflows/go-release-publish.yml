@@ -1,6 +1,8 @@
 name: Go release - publish
 
-# Reusable stage 2 of a release: publishes the draft created by go-release-build.yml. Each Windows
+# Reusable stage 2 of a release: publishes the draft created by go-release-build.yml. The draft's
+# build-manifest.txt must verify against the Secrets Manager Cosign key, be for this tag (and not a dev build
+# unless dev), and list every draft asset with its SHA-256; it stays on the release. Each Windows
 # drop-off (unsigned-<name>.exe) must have a matching signed-<name>.exe uploaded by DevOps; it is checked
 # (Authenticode chain, signer subject, and that it is the same build once the signature is removed) and
 # published as <name>.exe. checksums.txt is regenerated over every asset and signed with Cosign. Then the
@@ -78,7 +80,7 @@ jobs:
     outputs:
       already_published: ${{ steps.state.outputs.already_published }}
       release_url: ${{ steps.publish.outputs.url || steps.state.outputs.url }}
-      is_latest: ${{ steps.latest.outputs.is_latest }}
+      is_latest: ${{ steps.publish.outputs.is_latest || steps.latest.outputs.is_latest }}
     steps:
       - name: Install Harden Runner
         uses: checkmarx/harden-runner-action@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
@@ -99,6 +101,8 @@ jobs:
           DOCKER_IMAGE: ${{ inputs.docker_image }}
           DOCKERHUB_USERNAME: ${{ inputs.dockerhub_username }}
           SIGNER_SUBJECT: ${{ inputs.windows_signer_subject }}
+          HAS_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN != '' }}
+          HAS_OIDC_CONNECTIONID: ${{ secrets.DOCKERHUB_OIDC_CONNECTIONID != '' }}
         run: |
           set -euo pipefail
           errors=()
@@ -107,25 +111,38 @@ jobs:
           fi
           # An empty subject would match any signer
           [ -n "$SIGNER_SUBJECT" ] || errors+=("windows_signer_subject must not be empty.")
+          # Docker runs after the release is published, so its preconditions are checked here
           if [ "$DOCKER" = "true" ]; then
-            [ -n "$DOCKER_IMAGE" ]       || errors+=("docker requires docker_image.")
-            [ -n "$DOCKERHUB_USERNAME" ] || errors+=("docker requires dockerhub_username.")
+            [ -n "$DOCKER_IMAGE" ]                || errors+=("docker requires docker_image.")
+            [ -n "$DOCKERHUB_USERNAME" ]          || errors+=("docker requires dockerhub_username.")
+            [ "$HAS_ROLE_ARN" = "true" ]          || errors+=("docker requires SECRET_MANAGER_ROLE_ARN (Cosign keys).")
+            [ "$HAS_OIDC_CONNECTIONID" = "true" ] || errors+=("docker requires DOCKERHUB_OIDC_CONNECTIONID.")
           fi
           if [ "${#errors[@]}" -gt 0 ]; then
             printf '::error::%s\n' "${errors[@]}"
             exit 1
           fi
 
-          if ! state="$(gh release view "$TAG" --json isDraft,isPrerelease,url 2>/dev/null)"; then
+          if ! state="$(gh release view "$TAG" --json isDraft,isPrerelease,url,assets 2>/dev/null)"; then
             echo "::error::No release ${TAG}"
             exit 1
           fi
           is_draft="$(jq -r .isDraft <<< "$state")"
           is_prerelease="$(jq -r .isPrerelease <<< "$state")"
           url="$(jq -r .url <<< "$state")"
-          # A dev build may come from any ref, so it must never be published (or tagged in Docker) as latest
-          if [ "$DEV" != "true" ] && [ "$is_prerelease" = "true" ]; then
-            echo "::error::Release ${TAG} is a prerelease (a dev build); publish it with dev: true"
+          if [ "$DOCKER" = "true" ]; then
+            for a in cxscanremediate_linux_amd64 cxscanremediate_linux_arm64; do
+              jq -e --arg a "$a" 'any(.assets[]; .name == $a)' <<< "$state" > /dev/null \
+                || errors+=("docker requires ${a} on release ${TAG}.")
+            done
+          fi
+          # A draft's dev flag is checked against its signed build manifest later. On an already published
+          # release a dev build is a prerelease, and a non-dev re-run must not give it Docker `latest`.
+          if [ "$is_draft" = "false" ] && [ "$DEV" != "true" ] && [ "$is_prerelease" = "true" ]; then
+            errors+=("Release ${TAG} is a published prerelease (a dev build); re-run with dev: true")
+          fi
+          if [ "${#errors[@]}" -gt 0 ]; then
+            printf '::error::%s\n' "${errors[@]}"
             exit 1
           fi
           echo "url=${url}" >> "$GITHUB_OUTPUT"
@@ -201,10 +218,76 @@ jobs:
             exit 1
           fi
 
+      # The draft must be exactly what the build signed: build-manifest.txt verifies against the Secrets Manager
+      # key (never the draft's own cosign.pub), is for this tag and, unless dev, not a dev build. Every draft
+      # asset must be listed with a matching SHA-256 and every listed asset present. Exceptions, checked by later
+      # steps: signed-* (Authenticode), and leftovers of an earlier publish run that failed after uploading
+      # (checksums.txt, checksums.txt.sig, cosign.pub, X.exe, and unsigned-X.exe once removed).
+      - name: Verify build manifest
+        if: steps.state.outputs.already_published == 'false'
+        env:
+          TAG: ${{ inputs.tag }}
+          DEV: ${{ inputs.dev }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          cd "$ASSETS_DIR"
+          m=build-manifest.txt
+          if [ ! -f "$m" ] || [ ! -f "${m}.sig" ]; then
+            echo "::error::Draft ${TAG} has no ${m} and ${m}.sig (created by the Release run); re-run Release"
+            exit 1
+          fi
+          pub="$(mktemp)"; trap 'rm -f "$pub"' EXIT
+          printf '%s\n' "${COSIGN_PUBLIC_KEY}" > "$pub"
+          if ! cosign verify-blob --key "$pub" --signature "${m}.sig" "$m"; then
+            echo "::error::${m}.sig does not verify against the release Cosign key"
+            exit 1
+          fi
+          if grep -qvE '^(tag|sha|ref|dev)=|^[0-9a-f]{64}  [A-Za-z0-9._-]+$' "$m"; then
+            echo "::error::${m} is malformed"
+            exit 1
+          fi
+          if [ "$(sed -n 's/^tag=//p' "$m")" != "$TAG" ]; then
+            echo "::error::${m} is not for ${TAG}"
+            exit 1
+          fi
+          # A dev build may come from any ref, so it must never be published (or tagged in Docker) as latest
+          if [ "$DEV" != "true" ] && [ "$(sed -n 's/^dev=//p' "$m")" != "false" ]; then
+            echo "::error::${TAG} is a dev build (${m}); publish it with dev: true"
+            exit 1
+          fi
+          declare -A want=()
+          while read -r h n; do want["$n"]="$h"; done < <(grep -E '^[0-9a-f]{64}  ' "$m")
+          [ "${#want[@]}" -gt 0 ] || { echo "::error::${m} lists no assets"; exit 1; }
+          failed=false
+          for f in *; do
+            case "$f" in signed-*|"$m"|"${m}.sig") continue ;; esac
+            if [ -n "${want[$f]+set}" ]; then
+              [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "${want[$f]}" ] \
+                || { echo "::error::${f} does not match ${m}; it was changed after the build"; failed=true; }
+            else
+              case "$f" in
+                checksums.txt|checksums.txt.sig|cosign.pub) ;;
+                *) [ -n "${want["unsigned-${f}"]+set}" ] \
+                     || { echo "::error::${f} is not in ${m}; delete it from the draft"; failed=true; } ;;
+              esac
+            fi
+          done
+          for n in "${!want[@]}"; do
+            [ -f "$n" ] && continue
+            [[ "$n" == unsigned-* ]] && [ -f "${n#unsigned-}" ] && continue
+            echo "::error::${n} (listed in ${m}) is missing from the draft"
+            failed=true
+          done
+          [ "$failed" = "false" ]
+          echo "Draft assets match ${m}."
+
       # Any .exe other than the drop-offs and the X.exe of a present unsigned-X.exe is unverified. The only
-      # one accepted is a leftover of an earlier publish run that failed after uploading: it must be listed in
-      # the draft's checksums.txt, whose signature checks out against the Secrets Manager key (never the
-      # draft's own cosign.pub).
+      # one accepted is a leftover of an earlier publish run of this build that failed after uploading: it must
+      # be listed in the draft's checksums.txt, whose signature checks out against the Secrets Manager key (never
+      # the draft's own cosign.pub). Against replay of another release's signed checksums.txt, that file must list
+      # exactly this build's assets (build-manifest.txt, with unsigned-X.exe as X.exe, plus the manifest files),
+      # each matching the draft.
       - name: Check for unverified Windows binaries
         if: steps.state.outputs.already_published == 'false'
         env:
@@ -225,7 +308,14 @@ jobs:
           trusted=false
           if [ -f checksums.txt ] && [ -f checksums.txt.sig ] \
             && cosign verify-blob --key "$pub" --signature checksums.txt.sig checksums.txt; then
-            trusted=true
+            exp="$( { awk '/^[0-9a-f]{64}  / {n = $2; sub(/^unsigned-/, "", n); print n}' build-manifest.txt
+                      printf '%s\n' build-manifest.txt build-manifest.txt.sig; } | sort)"
+            if [ "$(awk '{print $2}' checksums.txt | sort)" = "$exp" ] \
+              && sha256sum --quiet --strict -c checksums.txt > /dev/null 2>&1; then
+              trusted=true
+            else
+              echo "::error::checksums.txt is signed but is not from a publish run of this build"
+            fi
           fi
           failed=false
           for f in "${stray[@]}"; do
@@ -262,6 +352,12 @@ jobs:
               echo "::error::Missing ${signed} (the signed copy of ${unsigned}); upload it to the draft release ${TAG}"
               exit 1
             fi
+            # Also checked by "Verify build manifest"; repeated so this comparison never trusts the draft alone
+            want="$(awk -v n="$unsigned" '$2 == n {print $1}' build-manifest.txt)"
+            if [ -z "$want" ] || [ "$(sha256sum < "$unsigned" | cut -d' ' -f1)" != "$want" ]; then
+              echo "::error::${unsigned} does not match build-manifest.txt"
+              exit 1
+            fi
             if ! out="$(osslsigncode verify -CAfile "$ca" -in "$signed" 2>&1)"; then
               echo "$out"
               echo "::error::Authenticode verification failed for ${signed}"
@@ -289,6 +385,8 @@ jobs:
             echo "Verified ${signed} -> ${name}" >> "$GITHUB_STEP_SUMMARY"
           done
 
+      # build-manifest.txt(.sig) stay on the release and are covered too (removing them before publishing would
+      # leave a failed run unrecoverable; removing them after breaks on immutable releases)
       - name: Generate checksums.txt
         if: steps.state.outputs.already_published == 'false'
         env:
@@ -377,27 +475,55 @@ jobs:
         run: |
           set -euo pipefail
           args=("$TAG" --draft=false)
+          is_latest=false
           if [ "$DEV" = "true" ]; then
             args+=(--prerelease --latest=false)
           else
-            args+=(--latest)
+            # A tag below the current latest (e.g. a patch of an older line) must not take `latest`, on GitHub
+            # or Docker. Semver order via sort -V: no leading v, and "-" as "~" so 1.2.0-rc.1 sorts before 1.2.0.
+            err="$(mktemp)"; trap 'rm -f "$err"' EXIT
+            if latest="$(gh api "repos/${GH_REPO}/releases/latest" -q .tag_name 2> "$err")"; then
+              lookup=ok
+            elif grep -q 'HTTP 404' "$err"; then
+              lookup=ok; latest=""   # no latest release yet
+            else
+              lookup=failed
+            fi
+            ver() { local v="${1#v}"; echo "${v//-/\~}"; }
+            if [ "$lookup" = "failed" ]; then
+              echo "::warning::Could not look up the current latest release; publishing ${TAG} without marking it latest"
+              args+=(--latest=false)
+            elif [ -n "$latest" ] \
+              && [ "$(printf '%s\n%s\n' "$(ver "$latest")" "$(ver "$TAG")" | sort -V | tail -n 1)" != "$(ver "$TAG")" ]; then
+              echo "::warning::${TAG} is lower than the current latest release ${latest}; publishing it without marking it latest"
+              args+=(--latest=false)
+            else
+              args+=(--latest)
+              is_latest=true
+            fi
           fi
           gh release edit "${args[@]}"
+          echo "is_latest=${is_latest}" >> "$GITHUB_OUTPUT"
           url="$(gh release view "$TAG" --json url -q .url)"
           echo "url=${url}" >> "$GITHUB_OUTPUT"
           echo "### Published ${TAG}: ${url}" >> "$GITHUB_STEP_SUMMARY"
 
-      # Runs on both paths: a re-run on an older tag must not move Docker `latest` back to it
+      # Re-run on an already published release: an older tag must not move Docker `latest` back to it
       - name: Check whether the tag is the latest release
         id: latest
+        if: steps.state.outputs.already_published == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          latest="$(gh api "repos/${GH_REPO}/releases/latest" -q .tag_name 2>/dev/null || true)"
-          if [ "$latest" = "$TAG" ]; then echo "is_latest=true"; else echo "is_latest=false"; fi >> "$GITHUB_OUTPUT"
+          if latest="$(gh api "repos/${GH_REPO}/releases/latest" -q .tag_name 2>/dev/null)"; then
+            if [ "$latest" = "$TAG" ]; then echo "is_latest=true"; else echo "is_latest=false"; fi >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not look up the latest release; Docker \`latest\` is not moved"
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+          fi
 
   docker:
     name: Docker image

@@ -2,8 +2,10 @@ name: Go release - build
 
 # Reusable stage 1 of a release: validate inputs, build the selected platforms with GoReleaser (macOS signed
 # and notarized with gon), then either create a draft release (Windows binaries attached as unsigned-<name>
-# for DevOps to sign) or, in Docker-only mode, push the image straight from the build. Nothing is published
-# here: go-release-publish.yml publishes the draft. On failure the draft (never a published release) is deleted.
+# for DevOps to sign) or, in Docker-only mode, push the image straight from the build. The draft carries
+# build-manifest.txt (tag, commit, ref, dev flag and the SHA-256 of every other draft asset), Cosign-signed in
+# the release environment; publish refuses a draft that does not match it. Nothing is published here:
+# go-release-publish.yml publishes the draft. On failure the draft (never a published release) is deleted.
 
 on:
   workflow_call:
@@ -376,9 +378,11 @@ jobs:
     needs: [preflight, build]
     if: inputs.create_release
     runs-on: ${{ inputs.linux_runner }}
+    environment: ${{ inputs.release_environment }}
     timeout-minutes: 15
     permissions:
       contents: write      # gh release create
+      id-token: write      # AWS OIDC for Secrets Manager (Cosign key for the build manifest)
     outputs:
       created: ${{ steps.create.outputs.created }}
       release_url: ${{ steps.create.outputs.url }}
@@ -388,6 +392,17 @@ jobs:
         with:
           use-policy-store: true
           api-key: ${{ secrets.STEP_SECURITY_API_KEY }}
+
+      - name: Check secrets
+        env:
+          HAS_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN != '' }}
+          HAS_AWS_REGION: ${{ secrets.SECRET_MANAGER_AWS_REGION != '' }}
+        run: |
+          set -euo pipefail
+          failed=false
+          [ "$HAS_ROLE_ARN" = "true" ]   || { echo "::error::create_release requires SECRET_MANAGER_ROLE_ARN (Cosign keys)."; failed=true; }
+          [ "$HAS_AWS_REGION" = "true" ] || { echo "::error::create_release requires SECRET_MANAGER_AWS_REGION (Cosign keys)."; failed=true; }
+          [ "$failed" = "false" ]
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -400,24 +415,11 @@ jobs:
           name: dist
           path: dist
 
-      - name: Create draft release
-        id: create
+      - name: Stage release assets
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.tag }}
-          DEV: ${{ inputs.dev }}
           EXTRA_ASSETS: ${{ inputs.extra_assets }}
-          TITLE_PREFIX: ${{ inputs.release_title_prefix != '' && inputs.release_title_prefix || github.event.repository.name }}
-          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::error::A release (possibly a draft) for '$TAG' already exists. Delete it or choose another tag."
-            exit 1
-          fi
-
           # Stage under the asset names (raw binaries share their path with the build output).
           # checksums.txt is generated at publish, so it is never attached here.
           stage="${RUNNER_TEMP}/assets"
@@ -439,7 +441,71 @@ jobs:
             [ -f "$f" ] || { echo "::error::extra asset not found: $f"; exit 1; }
             cp "$f" "${stage}/"
           done
+          # Names go into build-manifest.txt, which publish parses line by line
+          if ls -A "$stage" | grep -qvE '^[A-Za-z0-9._-]+$'; then
+            echo "::error::A staged asset name has characters outside [A-Za-z0-9._-]"
+            exit 1
+          fi
 
+      - name: Configure AWS Credentials for Secrets Manager
+        uses: step-security/configure-aws-credentials@169c21e4c75dca522fb69a37bfdb5d8d634b9da4 # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
+          aws-region: ${{ secrets.SECRET_MANAGER_AWS_REGION }}
+          role-session-name: release-build-manifest
+
+      - name: Fetch Cosign keys from AWS Secrets Manager
+        uses: step-security/aws-secretsmanager-get-secrets@102b6b2a2528747bcc321bb99ef326d8be7ef58f # v3.0.1
+        with:
+          secret-ids: |
+            COSIGN_PRIVATE_KEY,cosign/private_key
+            COSIGN_PUBLIC_KEY,cosign/public_key
+            COSIGN_PASSWORD,cosign/password
+
+      - name: Install Cosign
+        uses: step-security/cosign-installer@8c02650536457a1c912424ab6cb9734aa3eceb56 # v4.1.1
+
+      # Signed before the draft exists, so publish can refuse any asset replaced or added later and a dev build
+      # (which may come from any ref) published as a release. --use-signing-config=false: see the publish workflow.
+      - name: Write and sign build manifest
+        env:
+          TAG: ${{ inputs.tag }}
+          DEV: ${{ inputs.dev }}
+          REF: ${{ github.ref }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/assets"
+          m="${RUNNER_TEMP}/build-manifest.txt"
+          # "key=value" header lines, then "<sha256>  <name>" for every draft asset (sha256sum text format)
+          { echo "tag=${TAG}"; echo "sha=${RELEASE_SHA}"; echo "ref=${REF}"; echo "dev=${DEV}"
+            (cd "$stage" && sha256sum --text -- *); } > "$m"
+          cat "$m"
+          cosign sign-blob --yes --use-signing-config=false --key env://COSIGN_PRIVATE_KEY \
+            --output-signature "${m}.sig" "$m"
+          pub="$(mktemp)"; trap 'rm -f "$pub"' EXIT
+          printf '%s\n' "${COSIGN_PUBLIC_KEY}" > "$pub"
+          cosign verify-blob --key "$pub" --signature "${m}.sig" "$m"
+          mv "$m" "${m}.sig" "$stage/"
+
+      - name: Create draft release
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          DEV: ${{ inputs.dev }}
+          TITLE_PREFIX: ${{ inputs.release_title_prefix != '' && inputs.release_title_prefix || github.event.repository.name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::A release (possibly a draft) for '$TAG' already exists. Delete it or choose another tag."
+            exit 1
+          fi
+
+          stage="${RUNNER_TEMP}/assets"
           assets=("$stage"/*)
 
           args=("$TAG" "${assets[@]}" --draft --target "$RELEASE_SHA" --title "${TITLE_PREFIX} ${TAG}" --generate-notes)

@@ -471,7 +471,7 @@ jobs:
     permissions:
       contents: read       # checkout in the called workflow
       id-token: write      # Docker Hub OIDC + AWS OIDC (Cosign keys)
-    uses: ./.github/workflows/go-release-docker.yml
+    uses: ./.github/workflows/go-release-docker.yml # zizmor: ignore[self-repository] local reusable workflow; becomes a pinned ref when moved to plugins-release-workflow
     with:
       tag: ${{ inputs.tag }}
       docker_image: ${{ inputs.docker_image }}

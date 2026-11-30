@@ -1,44 +1,63 @@
 name: Release
 
-# Builds the binaries with goreleaser and attaches them, their checksums and the CI helper scripts
-# to a GitHub release when it is published. scan_and_check.sh / .ps1 download the release marked
-# "latest", so mark each new release as latest.
+# Stage 1: builds and signs the binaries and creates a DRAFT release (Windows .exe attached as unsigned-*
+# for DevOps to sign). Run "Publish" afterwards. See docs/RELEASING.md.
 
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (semantic version, e.g. 1.2.0 or 1.2.0-rc.1)"
+        required: true
+        type: string
+      linux:
+        description: "Build Linux"
+        type: boolean
+        default: true
+      windows:
+        description: "Build Windows"
+        type: boolean
+        default: true
+      macos:
+        description: "Build macOS (signed and notarized)"
+        type: boolean
+        default: true
+      create_release:
+        description: "Create a draft GitHub release with the built assets"
+        type: boolean
+        default: true
+      docker:
+        description: "Docker image (pushed at publish; pushed by this run if create_release is off)"
+        type: boolean
+        default: false
+      dev:
+        description: "Test run: prerelease, no Docker latest, may start from any ref"
+        type: boolean
+        default: true
 
 permissions: {}            # workflow default — deny all
 
+# One run per tag, so build and publish of the same tag never overlap.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
-  goreleaser:
-    name: Build and attach release assets
-    runs-on: cx-public-ubuntu-x64
-    timeout-minutes: 20
+  build:
+    name: Build
+    uses: ./.github/workflows/go-release-build.yml # zizmor: ignore[self-repository] local reusable workflow; becomes a pinned ref when moved to plugins-release-workflow
     permissions:
-      contents: write      # upload the release assets
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version-file: go.mod
-          cache: false     # no build cache in a job that can write to the repository
-
-      - name: Run GoReleaser
-        uses: step-security/goreleaser-action@1472c46ac6e641f2b929f1a893354288b3a6b6b6 # v7.2.1
-        with:
-          distribution: goreleaser
-          version: "v2.20.2"
-          args: release --clean
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      contents: write      # create the draft release
+      id-token: write      # AWS OIDC for Secrets Manager and Docker Hub
+    with:
+      tag: ${{ inputs.tag }}
+      linux: ${{ inputs.linux }}
+      windows: ${{ inputs.windows }}
+      macos: ${{ inputs.macos }}
+      create_release: ${{ inputs.create_release }}
+      docker: ${{ inputs.docker }}
+      dev: ${{ inputs.dev }}
+      extra_assets: "scan_and_check.sh scan_and_check.ps1"
+      docker_image: checkmarx/cx-scan-remediate
+      dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
+    secrets: inherit # zizmor: ignore[secrets-inherit] first-party reusable workflow in this repository

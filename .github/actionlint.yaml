@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - cx-public-ubuntu-x64
+    - cx-public-macos-15-x64

@@ -16,7 +16,7 @@ A dev run (`dev` on, the default) is a single **Release** run from any branch; s
       `SECRET_MANAGER_AWS_REGION` even without macOS. Dev Release needs no Cosign key and no Apple secrets.
 - [ ] Only for Publish `docker` or `both`: environment secret `DOCKERHUB_OIDC_CONNECTIONID`, repo variable
       `DOCKERHUB_USERNAME`, and the Docker Hub repository `checkmarx/cx-scan-remediate` with push rights for the
-      OIDC connection. Release and Publish `github` never read them.
+      OIDC connection. The image is linux/amd64 only (no arm64 binary is needed). Release and Publish `github` never read them.
 - [ ] **Required reviewers on the `release` environment (mandatory).** Release accepts dev builds from any
       branch, and those builds run in this environment. The environment holds the Cosign signing key, the Apple
       certificate and the Docker Hub push connection. Without a reviewer, anyone with write access could run
@@ -86,8 +86,8 @@ Publish refuses, before publishing anything:
 - a signer whose certificate subject lacks `Checkmarx`;
 - a missing or altered `signed-*` file;
 - with `docker` or `both`: missing `DOCKERHUB_OIDC_CONNECTIONID`, `SECRET_MANAGER_ROLE_ARN`,
-  `SECRET_MANAGER_AWS_REGION`, Docker image or username, or a release without `cxscanremediate_linux_amd64` and
-  `cxscanremediate_linux_arm64`;
+  `SECRET_MANAGER_AWS_REGION` (not needed for a published prerelease, whose image is unsigned), Docker image or
+  username, or a release without `cxscanremediate_linux_amd64`;
 - with `docker`: a draft release.
 
 ## Dev runs
@@ -103,6 +103,7 @@ There is no draft and no verification run, and Release never pushes Docker. For 
 Cosign signature, because the release is a prerelease. Publish `github` or `both` refuses a published
 prerelease. Use tags that cannot clash with real releases (for example `0.0.0-dev.1`):
 a published dev release keeps its tag. Delete a dev release by hand when you are done with it.
+A dev image built via Publish uses the Dockerfile from the default branch, not from the branch the dev binaries came from.
 
 ## Docker image only
 
@@ -110,6 +111,12 @@ Run **Publish** with `publish: docker` to push, or re-push, the image of an alre
 example after a failed Docker job or a Docker Hub outage). Re-pushing overwrites `<tag>`. For a non-prerelease the
 image is signed with Cosign and `latest` moves only if the tag is the current latest release; for a published
 prerelease (dev) it is `<tag>` only, unsigned.
+
+The image is linux/amd64 only. It is built as in `Checkmarx/ast-cli`: the job downloads
+`cxscanremediate_linux_amd64` from the release, checks it against `checksums.txt`, and runs `docker build` in a
+temporary directory holding only the Dockerfile and that binary. It then runs `docker push` for `<tag>` (and
+`latest` when it moves) and `cosign sign --yes --key env://COSIGN_PRIVATE_KEY checkmarx/cx-scan-remediate:<tag>`
+(by tag), followed by a `cosign verify` with the public key. The Dockerfile used is the one on the default branch.
 
 ## Recovering from failures
 
@@ -137,10 +144,11 @@ sha256sum -c checksums.txt --ignore-missing
 
 Releases carry no Cosign signature for the files: the Windows binary is Authenticode-signed and the macOS
 binary is signed and notarized (non-dev releases). Non-dev Docker images are signed with Cosign; verify them
-with the Cosign public key (Secrets Manager `cosign/public_key`, ask DevOps for the PEM):
+with the repo's Cosign public key (Secrets Manager `cosign/public_key`, ask DevOps for the PEM, saved as
+`cosign.pub`):
 
 ```sh
-cosign verify --key <cosign-public-key.pem> checkmarx/cx-scan-remediate:<tag>
+cosign verify --key cosign.pub checkmarx/cx-scan-remediate:<tag>
 ```
 
 Use cosign v3: the signatures are produced by cosign v3.0.5. Dev releases and dev images are unsigned.

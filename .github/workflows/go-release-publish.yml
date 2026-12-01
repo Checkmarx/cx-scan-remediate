@@ -1,15 +1,17 @@
 name: Go release - publish
 
-# Reusable stage 2 of a real release with Windows (dev runs and real releases without Windows are published by
-# go-release-build.yml; Publish is then only for Docker): publishes the draft created by go-release-build.yml. The draft's build-manifest.txt must verify
-# against the Secrets Manager Cosign key, be for this tag, not be a dev build, and list every draft asset with
-# its SHA-256; it stays on the release. Each Windows drop-off (unsigned-<name>.exe) must have a matching
-# signed-<name>.exe uploaded by DevOps; it is checked (Authenticode chain, signer subject, and that it is the
-# same build once the signature is removed) and published as <name>.exe. checksums.txt is regenerated over
-# every asset. Then the draft is published and, optionally, the Docker image is pushed (and Cosign-signed)
-# from the published Linux binaries. `publish` selects what runs: github (default; no Docker input or secret is
-# read), docker (release must already be published; no verification, image only; a published prerelease gets
-# <tag> only, unsigned), or both (publish, then Docker; an already published release goes straight to Docker).
+# Reusable stage 2 of a real release with Windows: publishes the draft created by go-release-build.yml (dev
+# runs and real releases without Windows are published there; Publish is then only for Docker). The draft's
+# build-manifest.txt must verify against the Secrets Manager Cosign key, be for this tag, not be a dev build,
+# and list every draft asset with its SHA-256; it stays on the release. The raw Windows drop-off
+# (unsigned-cxscanremediate_windows_amd64.exe) must have a signed-<same name> uploaded by DevOps; it is checked
+# (Authenticode chain, signer subject, and that it is the same build once the signature is removed). Each
+# unsigned-<zip> is then re-packed with the signed binary in place of the unsigned one and published as <zip>;
+# no raw binary is published. cxscanremediate_<ver>_checksums.txt is regenerated over every asset. Then the
+# draft is published and, optionally, the Docker image is pushed (and Cosign-signed) from the published Linux
+# archive. `publish` selects what runs: github (default; no Docker input or secret is read), docker (release
+# must already be published; no verification, image only; a published prerelease gets <tag> only, unsigned),
+# or both (publish, then Docker; an already published release goes straight to Docker).
 
 on:
   workflow_call:
@@ -174,7 +176,8 @@ jobs:
           [ "$HAS_OIDC_CONNECTIONID" = "true" ] || errors+=("publish docker requires DOCKERHUB_OIDC_CONNECTIONID.")
           if [ "${#errors[@]}" -eq 0 ]; then
             names="$(gh release view "$TAG" --json assets -q '.assets[].name')"
-            grep -qxF -- cxscanremediate_linux_amd64 <<< "$names"               || errors+=("publish docker requires cxscanremediate_linux_amd64 on release ${TAG}.")
+            archive="cxscanremediate_${TAG#v}_linux_x64.tar.gz"
+            grep -qxF -- "$archive" <<< "$names" || errors+=("publish docker requires ${archive} on release ${TAG}.")
           fi
           if [ "${#errors[@]}" -gt 0 ]; then
             printf '::error::%s\n' "${errors[@]}"
@@ -215,12 +218,12 @@ jobs:
         if: steps.state.outputs.run_publish == 'true'
         uses: step-security/cosign-installer@8c02650536457a1c912424ab6cb9734aa3eceb56 # v4.1.1
 
-      - name: Install osslsigncode
+      - name: Install osslsigncode, zip and unzip
         if: steps.state.outputs.run_publish == 'true'
         run: |
           set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -y -q osslsigncode
+          sudo apt-get install -y -q osslsigncode zip unzip
 
       - name: Download draft assets
         if: steps.state.outputs.run_publish == 'true'
@@ -244,8 +247,8 @@ jobs:
       # key (never a key on the draft), is for this tag and not a dev build (dev never makes drafts, so dev=true
       # means tampering). Every draft asset must be listed with a matching SHA-256 and every listed asset
       # present. Exceptions: signed-* (checked by Authenticode later), and leftovers of an earlier publish run
-      # that failed after uploading: checksums.txt (regenerated) and X.exe next to its unsigned-X.exe
-      # (replaced by the verified file).
+      # that failed after uploading: cxscanremediate_<ver>_checksums.txt (regenerated) and X.zip next to its
+      # unsigned-X.zip (replaced by the re-packed file).
       - name: Verify build manifest
         if: steps.state.outputs.run_publish == 'true'
         env:
@@ -281,25 +284,26 @@ jobs:
           declare -A want=()
           while read -r h n; do want["$n"]="$h"; done < <(grep -E '^[0-9a-f]{64}  ' "$m")
           [ "${#want[@]}" -gt 0 ] || { echo "::error::${m} lists no assets"; exit 1; }
+          sums="cxscanremediate_${TAG#v}_checksums.txt"
           failed=false
           for f in *; do
             case "$f" in signed-*|"$m"|"${m}.sig") continue ;; esac
             if [ -n "${want[$f]+set}" ]; then
               [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "${want[$f]}" ] \
                 || { echo "::error::${f} does not match ${m}; it was changed after the build"; failed=true; }
+            elif [ "$f" = "$sums" ]; then
+              :
+            elif [[ "$f" == *.zip ]] && [ -n "${want["unsigned-${f}"]+set}" ]; then
+              :
             else
-              case "$f" in
-                checksums.txt) ;;
-                *) [ -n "${want["unsigned-${f}"]+set}" ] \
-                     || { echo "::error::${f} is not in ${m}; delete it from the draft"; failed=true; } ;;
-              esac
+              echo "::error::${f} is not in ${m}; delete it from the draft"; failed=true
             fi
           done
           for n in "${!want[@]}"; do
             [ -f "$n" ] && continue
-            if [[ "$n" == unsigned-* ]] && [ -f "${n#unsigned-}" ]; then
-              # An earlier run uploaded X.exe and removed the drop-offs; nothing signed proves X.exe is this build
-              echo "::error::${n} is missing (removed by an earlier Publish run). Delete ${n#unsigned-} from the draft, re-upload ${n} (from the Release run's dist artifact; it must match ${m}) and signed-${n#unsigned-}, then re-run Publish"
+            if [[ "$n" == unsigned-*.zip ]] && [ -f "${n#unsigned-}" ]; then
+              # An earlier run uploaded X.zip and removed the drop-offs; nothing signed proves X.zip is this build
+              echo "::error::${n} is missing (removed by an earlier Publish run). Delete ${n#unsigned-} from the draft, re-upload the unsigned-* drop-offs (the Release run's dist artifact, renamed; they must match ${m}) and signed-cxscanremediate_windows_amd64.exe, then re-run Publish"
             else
               echo "::error::${n} (listed in ${m}) is missing from the draft"
             fi
@@ -308,9 +312,11 @@ jobs:
           [ "$failed" = "false" ]
           echo "Draft assets match ${m}."
 
-      # Any .exe other than the drop-offs and the X.exe of a present unsigned-X.exe is unverified and refused.
-      # No signed anchor covers a signed X.exe left by an earlier run (the build manifest lists only the unsigned
-      # bytes), so recovery is re-uploading the drop-offs. A second check after "Verify build manifest".
+      # Releases carry no raw binaries: any .exe other than the drop-offs is refused. Any .zip other than the
+      # drop-offs and the X.zip of a present unsigned-X.zip (replaced by the re-packed file) is unverified and
+      # refused, and so is any signed-* other than signed-X.exe for a present unsigned-X.exe. No signed anchor
+      # covers a zip left by an earlier run (the build manifest lists only the unsigned bytes), so recovery is
+      # re-uploading the drop-offs. A second check after "Verify build manifest".
       - name: Check for unverified Windows binaries
         if: steps.state.outputs.run_publish == 'true'
         env:
@@ -323,14 +329,25 @@ jobs:
           failed=false
           for f in *.exe; do
             case "$f" in unsigned-*|signed-*) continue ;; esac
+            echo "::error::${f} is not a release asset (releases carry no raw binaries); delete it from the draft release ${TAG}"
+            failed=true
+          done
+          for f in *.zip; do
+            case "$f" in unsigned-*|signed-*) continue ;; esac
             [ -f "unsigned-${f}" ] && continue
-            echo "::error::${f} has no unsigned-${f} drop-off; delete it and re-upload unsigned-${f} and signed-${f} to the draft release ${TAG}"
+            echo "::error::${f} has no unsigned-${f} drop-off; delete it and re-upload unsigned-${f} to the draft release ${TAG}"
+            failed=true
+          done
+          for f in signed-*; do
+            [[ "$f" == signed-*.exe ]] && [ -f "unsigned-${f#signed-}" ] && continue
+            echo "::error::${f} has no unsigned-${f#signed-} drop-off (only the raw .exe is signed); delete it from the draft release ${TAG}"
             failed=true
           done
           [ "$failed" = "false" ]
 
       # Each unsigned-X.exe needs a signed-X.exe that chains to a trusted CA, is signed by the expected
-      # subject and, with its signature removed, is byte-identical to unsigned-X.exe. It is renamed to X.exe.
+      # subject and, with its signature removed, is byte-identical to unsigned-X.exe. It is moved to
+      # VERIFIED_DIR/X.exe (outside the assets, never published raw) for the zip re-pack.
       # CA_FILE is for local tests only.
       - name: Verify Windows signatures
         if: steps.state.outputs.run_publish == 'true'
@@ -338,12 +355,14 @@ jobs:
           TAG: ${{ inputs.tag }}
           SIGNER_SUBJECT: ${{ inputs.windows_signer_subject }}
           ASSETS_DIR: ${{ runner.temp }}/release-assets
+          VERIFIED_DIR: ${{ runner.temp }}/verified-windows
         run: |
           set -euo pipefail
           shopt -s nullglob
           ca="${CA_FILE:-/etc/ssl/certs/ca-certificates.crt}"
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
+          mkdir -p "$VERIFIED_DIR"
           cd "$ASSETS_DIR"
           for unsigned in unsigned-*.exe; do
             name="${unsigned#unsigned-}"
@@ -381,31 +400,95 @@ jobs:
               echo "::error::${signed} is not a signed copy of ${unsigned}"
               exit 1
             fi
-            mv "$signed" "$name"
-            echo "Verified ${signed} -> ${name}" >> "$GITHUB_STEP_SUMMARY"
+            mv "$signed" "${VERIFIED_DIR}/${name}"
+            echo "Verified ${signed}" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      # Each unsigned-X.zip (checked against build-manifest.txt again here) must hold exactly LICENSE.txt and
+      # cxscanremediate.exe, the .exe byte-identical to the one unsigned-*.exe drop-off. X.zip is a copy of it
+      # with that entry replaced by the verified signed file (same name, mode and time; `zip -X` updates only
+      # that entry), checked afterwards: same entries in the same order, other entries unchanged. A leftover X.zip
+      # from an earlier run is overwritten, never reused.
+      - name: Re-pack Windows zips with the signed binary
+        if: steps.state.outputs.run_publish == 'true'
+        env:
+          TAG: ${{ inputs.tag }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+          VERIFIED_DIR: ${{ runner.temp }}/verified-windows
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          export TZ=UTC     # zip -X stores the entry time as DOS local time only
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$ASSETS_DIR"
+          exes=(unsigned-*.exe); zips=(unsigned-*.zip)
+          [ "${#exes[@]}" -eq 1 ] || { echo "::error::Expected one unsigned-*.exe on the draft ${TAG}, found ${#exes[@]}"; exit 1; }
+          [ "${#zips[@]}" -gt 0 ] || { echo "::error::No unsigned-*.zip on the draft ${TAG}; re-run Release"; exit 1; }
+          signed="${VERIFIED_DIR}/${exes[0]#unsigned-}"
+          [ -f "$signed" ] || { echo "::error::${exes[0]} has no verified signed copy"; exit 1; }
+          unsigned_hash="$(sha256sum < "${exes[0]}")"
+          signed_hash="$(sha256sum < "$signed")"
+          e=cxscanremediate.exe
+          for z in "${zips[@]}"; do
+            out="${z#unsigned-}"
+            want="$(awk -v n="$z" '$2 == n {print $1}' build-manifest.txt)"
+            if [ -z "$want" ] || [ "$(sha256sum < "$z" | cut -d' ' -f1)" != "$want" ]; then
+              echo "::error::${z} does not match build-manifest.txt"
+              exit 1
+            fi
+            entries="$(unzip -Z1 "$z")"
+            if [ "$(LC_ALL=C sort <<< "$entries")" != "$(printf '%s\n' LICENSE.txt "$e")" ]; then
+              echo "::error::${z} must hold exactly LICENSE.txt and ${e}"
+              exit 1
+            fi
+            d="${work}/${out}.d"
+            mkdir "$d"
+            unzip -q "$z" "$e" -d "$d"
+            if [ "$(sha256sum < "${d}/${e}")" != "$unsigned_hash" ]; then
+              echo "::error::${e} in ${z} is not ${exes[0]}"
+              exit 1
+            fi
+            # unzip restores the exact time; the DOS field holds it rounded down to 2 s (Go's archive/zip), while
+            # zip rounds odd seconds up, so the even second is set to keep the entry's DOS time
+            t="$(stat -c %Y "${d}/${e}")"
+            cat "$signed" > "${d}/${e}"         # in place: keeps the extracted mode
+            touch -d "@$((t - t % 2))" "${d}/${e}"
+            cp "$z" "${work}/${out}"
+            (cd "$d" && zip -X -q "${work}/${out}" "$e")
+            [ "$(unzip -Z1 "${work}/${out}")" = "$entries" ] || { echo "::error::Re-packing ${z} changed its entries"; exit 1; }
+            [ "$(unzip -p "${work}/${out}" "$e" | sha256sum)" = "$signed_hash" ] \
+              || { echo "::error::${e} in the re-packed ${out} is not the signed file"; exit 1; }
+            [ "$(unzip -p "${work}/${out}" LICENSE.txt | sha256sum)" = "$(unzip -p "$z" LICENSE.txt | sha256sum)" ] \
+              || { echo "::error::Re-packing ${z} changed LICENSE.txt"; exit 1; }
+            mv -f "${work}/${out}" "$out"
+            echo "Re-packed ${z} -> ${out} with the signed ${e}" >> "$GITHUB_STEP_SUMMARY"
           done
 
       # build-manifest.txt(.sig) stay on the release and are covered too (removing them before publishing would
       # leave a failed run unrecoverable; removing them after breaks on immutable releases)
-      - name: Generate checksums.txt
+      - name: Generate checksums file
         if: steps.state.outputs.run_publish == 'true'
         env:
+          TAG: ${{ inputs.tag }}
           ASSETS_DIR: ${{ runner.temp }}/release-assets
         run: |
           set -euo pipefail
           cd "$ASSETS_DIR"
+          sums="cxscanremediate_${TAG#v}_checksums.txt"
           files=()
           for f in *; do
             case "$f" in
-              unsigned-*|signed-*|checksums.txt) ;;
+              unsigned-*|signed-*|"$sums") ;;
               *) files+=("$f") ;;
             esac
           done
           [ "${#files[@]}" -gt 0 ] || { echo "::error::No release assets to checksum"; exit 1; }
-          sha256sum --text -- "${files[@]}" > checksums.txt # "<hash>  <name>", the format go-release-docker.yml expects
-          cat checksums.txt
+          # "<hash>  <name>", the format go-release-docker.yml and the scan scripts expect
+          sha256sum --text -- "${files[@]}" > "$sums"
+          cat "$sums"
 
-      - name: Upload signed files and remove drop-offs
+      - name: Upload re-packed zips and remove drop-offs
         if: steps.state.outputs.run_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -417,8 +500,8 @@ jobs:
           shopt -s nullglob
           cd "$ASSETS_DIR"
           upload=()
-          for unsigned in unsigned-*.exe; do upload+=("${unsigned#unsigned-}"); done
-          upload+=(checksums.txt)
+          for unsigned in unsigned-*.zip; do upload+=("${unsigned#unsigned-}"); done
+          upload+=("cxscanremediate_${TAG#v}_checksums.txt")
           gh release upload "$TAG" "${upload[@]}" --clobber
           names="$(gh release view "$TAG" --json assets -q '.assets[].name')"
           while IFS= read -r a; do
@@ -436,11 +519,16 @@ jobs:
           ASSETS_DIR: ${{ runner.temp }}/release-assets
         run: |
           set -euo pipefail
-          expected="$( { awk '{print $2}' "${ASSETS_DIR}/checksums.txt"; echo checksums.txt; } | sort)"
+          sums="cxscanremediate_${TAG#v}_checksums.txt"
+          expected="$( { awk '{print $2}' "${ASSETS_DIR}/${sums}"; echo "$sums"; } | sort)"
           actual="$(gh release view "$TAG" --json assets -q '.assets[].name' | sort)"
           # Names are echoed below, so refuse anything that could be read as a workflow command
           if grep -qvE '^[A-Za-z0-9._-]+$' <<< "$actual"; then
             echo "::error::A release asset name has characters outside [A-Za-z0-9._-]; rename or delete it"
+            exit 1
+          fi
+          if grep -qiE '\.exe$' <<< "$actual"; then
+            echo "::error::A raw .exe is on release ${TAG}; releases carry only archives"
             exit 1
           fi
           if [ "$expected" != "$actual" ]; then
@@ -448,7 +536,7 @@ jobs:
             comm -23 <(echo "$expected") <(echo "$actual") | sed 's/^/::error::Missing asset on release: /'
             exit 1
           fi
-          echo "Assets match checksums.txt."
+          echo "Assets match ${sums}."
 
       - name: Publish release
         id: publish

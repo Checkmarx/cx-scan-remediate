@@ -90,7 +90,7 @@ curl -L https://raw.githubusercontent.com/Checkmarx/cx-scan-remediate/refs/heads
   /tmp/scan_and_check.sh
 ```
 
-On a Windows agent (x64) use `scan_and_check.ps1` from this repo or the release instead. It performs the same steps with the same environment variables, runs on Windows PowerShell 5.1 or PowerShell 7, and needs `curl.exe` (included with Windows 10 1803+ and Windows Server 2019+). It downloads `ast-cli_<version>_windows_x64.zip` and `cxscanremediate_windows_amd64.exe`, verifies their checksums and uses the same exit codes. For example:
+On a Windows agent (x64) use `scan_and_check.ps1` from this repo or the release instead. It performs the same steps with the same environment variables, runs on Windows PowerShell 5.1 or PowerShell 7, and needs `curl.exe` (included with Windows 10 1803+ and Windows Server 2019+). It downloads `ast-cli_<version>_windows_x64.zip` and `cxscanremediate_<version>_windows_x64.zip`, verifies their checksums, unpacks them and uses the same exit codes. For example:
 ```
 curl.exe -L https://raw.githubusercontent.com/Checkmarx/cx-scan-remediate/refs/heads/master/scan_and_check.ps1 -o scan_and_check.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scan_and_check.ps1
@@ -101,7 +101,7 @@ The scripts do the following:
 0. Detect the platform (Linux x86_64 or arm64; anything else stops with exit code 2)
 1. Download the latest Checkmarx One ast-cli (https://github.com/Checkmarx/ast-cli/releases), verify its SHA-256 against the checksums file published with that release (the script stops with exit code 3 on a mismatch), and unpack it
 2. Run a scan with all engines against the pipeline's source code using Checkmarx One, failing if there is any Critical or High result (thresholds are set per engine, see `CXSR_THRESHOLD`). The JSON report is written to the script's work directory (`--output-path`), not the scanned source directory, so a stale report in a cached workspace can never be picked up, and the tool is given it as `CXSR_REPORT_FILE`
-3. If the scan fails, it will download the cxscanremediate binary from this repository's releases, and verify its SHA-256
+3. If the scan fails, it will download the cxscanremediate archive for the platform (`cxscanremediate_<version>_linux_x64.tar.gz`, `..._linux_arm64.tar.gz` or `..._windows_x64.zip`; `<version>` is the release tag without a leading `v`) from this repository's releases, verify its SHA-256 against `cxscanremediate_<version>_checksums.txt` (exit code 3 on a mismatch), and unpack it (exit code 3 if an archive that passed the checksum check cannot be unpacked or lacks the `cxscanremediate` binary)
 4. Run the cxscanremediate tool to trigger Checkmarx One AI-Triage on up to 5 Critical/High SAST and SCA findings in the To_Verify state, then AI-Remediation on the most-severe Confirmed or Urgent finding (if any)
 5. Once a code-remediation is available, apply the code fix and raise a pull request against the original repository
 
@@ -129,7 +129,7 @@ Optional, for the tool (defaults in brackets; the same variables work when you r
 Optional, for the scripts:
 - CXSR_THRESHOLD: the `--threshold` given to the scan [critical and high at 1 for each engine]
 - CX_CLI_VERSION: AST CLI release tag to use instead of the latest, e.g. 2.3.71
-- CXSR_VERSION: cx-scan-remediate release tag to download, e.g. v0.0.11 [the latest release, as GitHub reports it - make sure each new release is marked "latest"]; its SHA-256 is verified against the release's checksums.txt
+- CXSR_VERSION: cx-scan-remediate release tag to download, e.g. v0.0.11 (a semantic version with an optional leading `v`, e.g. `0.2.0` or `1.2.0-rc.1`; anything else stops with exit code 2) [the latest release, as GitHub reports it - make sure each new release is marked "latest"]; its archive's SHA-256 is verified against the release's `cxscanremediate_<version>_checksums.txt` (`<version>` = the tag without a leading `v`). Releases made before the archive-only asset layout cannot be used by these scripts
 - CXSR_RELEASE_REPO: the GitHub repository (owner/name) to download the tool from, e.g. when your organization hosts its own release
 - CXSR_WORKDIR: a directory for the downloads and the report [a new temporary directory, removed on exit; a directory you give is kept]
 - CXSR_PROXY: proxy URL (e.g. http://proxy.corp:8080) used for the downloads, the AST CLI and the tool

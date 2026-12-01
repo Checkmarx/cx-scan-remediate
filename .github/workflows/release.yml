@@ -2,7 +2,7 @@ name: Release
 
 # Stage 1: builds and signs the binaries and creates a DRAFT release (Windows .exe attached as unsigned-*
 # for DevOps to sign). Run "Publish" afterwards. With dev on (the default) nothing is signed and the release is
-# published by this run as a prerelease, never latest; no Publish run. See docs/RELEASING.md.
+# published by this run as a prerelease, never latest; no Publish run. No Docker here: use Publish. See docs/RELEASING.md.
 
 on:
   workflow_dispatch:
@@ -24,13 +24,9 @@ on:
         type: boolean
         default: true
       create_release:
-        description: "Create a GitHub release with the built assets (a draft unless dev)"
+        description: "Create a GitHub release with the built assets (a draft unless dev); off = build only"
         type: boolean
         default: true
-      docker:
-        description: "Docker image (non-dev release: pushed at publish; dev or create_release off: pushed by this run)"
-        type: boolean
-        default: false
       dev:
         description: "Test run: unsigned, published here as a prerelease (never latest), may start from any ref"
         type: boolean
@@ -49,16 +45,13 @@ jobs:
     uses: ./.github/workflows/go-release-build.yml # zizmor: ignore[self-repository] local reusable workflow; becomes a pinned ref when moved to plugins-release-workflow
     permissions:
       contents: write      # create the draft release
-      id-token: write      # AWS OIDC for Secrets Manager and Docker Hub
+      id-token: write      # AWS OIDC for Secrets Manager
     with:
       tag: ${{ inputs.tag }}
       linux: ${{ inputs.linux }}
       windows: ${{ inputs.windows }}
       macos: ${{ inputs.macos }}
       create_release: ${{ inputs.create_release }}
-      docker: ${{ inputs.docker }}
       dev: ${{ inputs.dev }}
       extra_assets: "scan_and_check.sh scan_and_check.ps1"
-      docker_image: checkmarx/cx-scan-remediate
-      dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
     secrets: inherit # zizmor: ignore[secrets-inherit] first-party reusable workflow in this repository

@@ -137,7 +137,11 @@ jobs:
             echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
             echo "already_published=true" >> "$GITHUB_OUTPUT"
             echo "run_publish=false" >> "$GITHUB_OUTPUT"
-            echo "Release ${TAG} is already published (${url}); skipping to Docker." >> "$GITHUB_STEP_SUMMARY"
+            if [ "$PUBLISH" = "github" ]; then
+              echo "::notice::Release ${TAG} is already published; nothing to do (publish: github)"
+            else
+              echo "Release ${TAG} is already published (${url}); skipping to Docker." >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
             echo "already_published=false" >> "$GITHUB_OUTPUT"
@@ -156,19 +160,21 @@ jobs:
           HAS_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN != '' }}
           HAS_AWS_REGION: ${{ secrets.SECRET_MANAGER_AWS_REGION != '' }}
           HAS_OIDC_CONNECTIONID: ${{ secrets.DOCKERHUB_OIDC_CONNECTIONID != '' }}
+          IS_PRERELEASE: ${{ steps.state.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           errors=()
           [ -n "$DOCKER_IMAGE" ]                || errors+=("publish docker requires docker_image.")
           [ -n "$DOCKERHUB_USERNAME" ]          || errors+=("publish docker requires dockerhub_username.")
-          [ "$HAS_ROLE_ARN" = "true" ]          || errors+=("publish docker requires SECRET_MANAGER_ROLE_ARN (Cosign keys).")
-          [ "$HAS_AWS_REGION" = "true" ]        || errors+=("publish docker requires SECRET_MANAGER_AWS_REGION (Cosign keys).")
+          # A published prerelease is a dev build: its image is unsigned, so no Cosign keys are needed
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            [ "$HAS_ROLE_ARN" = "true" ]   || errors+=("publish docker requires SECRET_MANAGER_ROLE_ARN (Cosign keys).")
+            [ "$HAS_AWS_REGION" = "true" ] || errors+=("publish docker requires SECRET_MANAGER_AWS_REGION (Cosign keys).")
+          fi
           [ "$HAS_OIDC_CONNECTIONID" = "true" ] || errors+=("publish docker requires DOCKERHUB_OIDC_CONNECTIONID.")
           if [ "${#errors[@]}" -eq 0 ]; then
             names="$(gh release view "$TAG" --json assets -q '.assets[].name')"
-            for a in cxscanremediate_linux_amd64 cxscanremediate_linux_arm64; do
-              grep -qxF -- "$a" <<< "$names" || errors+=("publish docker requires ${a} on release ${TAG}.")
-            done
+            grep -qxF -- cxscanremediate_linux_amd64 <<< "$names"               || errors+=("publish docker requires cxscanremediate_linux_amd64 on release ${TAG}.")
           fi
           if [ "${#errors[@]}" -gt 0 ]; then
             printf '::error::%s\n' "${errors[@]}"
@@ -516,7 +522,6 @@ jobs:
       docker_image: ${{ inputs.docker_image }}
       push_latest: ${{ needs.verify-and-publish.outputs.is_latest == 'true' && needs.verify-and-publish.outputs.is_prerelease != 'true' }}
       sign: ${{ needs.verify-and-publish.outputs.is_prerelease != 'true' }}
-      binaries_from: release
       dockerhub_username: ${{ inputs.dockerhub_username }}
       linux_runner: ${{ inputs.linux_runner }}
       release_environment: ${{ inputs.release_environment }}

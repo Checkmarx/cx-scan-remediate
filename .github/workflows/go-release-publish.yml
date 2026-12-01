@@ -1,7 +1,7 @@
 name: Go release - publish
 
-# Reusable stage 2 of a non-dev release (dev runs are published by go-release-build.yml and never reach
-# here): publishes the draft created by go-release-build.yml. The draft's build-manifest.txt must verify
+# Reusable stage 2 of a real release with Windows (dev runs and real releases without Windows are published by
+# go-release-build.yml; Publish is then only for Docker): publishes the draft created by go-release-build.yml. The draft's build-manifest.txt must verify
 # against the Secrets Manager Cosign key, be for this tag, not be a dev build, and list every draft asset with
 # its SHA-256; it stays on the release. Each Windows drop-off (unsigned-<name>.exe) must have a matching
 # signed-<name>.exe uploaded by DevOps; it is checked (Authenticode chain, signer subject, and that it is the

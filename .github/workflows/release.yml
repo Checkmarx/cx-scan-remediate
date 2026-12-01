@@ -1,8 +1,12 @@
 name: Release
 
-# Stage 1: builds and signs the binaries and creates a DRAFT release (Windows .exe attached as unsigned-*
-# for DevOps to sign). Run "Publish" afterwards. With dev on (the default) nothing is signed and the release is
-# published by this run as a prerelease, never latest; no Publish run. No Docker here: use Publish. See docs/RELEASING.md.
+# Builds the selected platforms (macOS signed and notarized unless dev). Three shapes, see docs/RELEASING.md:
+#   - dev on (the default): unsigned, published by this run as a prerelease, never latest; no Publish run.
+#   - dev off, windows off: published by this run as a normal release (latest unless the tag is below the current
+#     latest); the approval of the release environment is the publish gate; no Publish run (except for Docker).
+#   - dev off, windows on: a DRAFT with a Cosign-signed build manifest (Windows .exe attached as unsigned-* for
+#     DevOps to sign); run "Publish" afterwards.
+# No Docker here: use Publish.
 
 on:
   workflow_dispatch:
@@ -16,7 +20,7 @@ on:
         type: boolean
         default: true
       windows:
-        description: "Build Windows"
+        description: "Build Windows (a real release with Windows is a draft for DevOps signing, then Publish; without it, it is published by this run)"
         type: boolean
         default: true
       macos:
@@ -24,11 +28,11 @@ on:
         type: boolean
         default: true
       create_release:
-        description: "Create a GitHub release with the built assets (a draft unless dev); off = build only"
+        description: "Create a GitHub release with the built assets (a draft only for a real release with Windows); off = build only"
         type: boolean
         default: true
       dev:
-        description: "Test run: unsigned, published here as a prerelease (never latest), may start from any ref"
+        description: "Test run: unsigned, published here as a prerelease (never latest), may start from any ref. Off = real release (default branch only)"
         type: boolean
         default: true
 

@@ -1,13 +1,14 @@
 name: Go release - build
 
 # Reusable stage 1 of a release: validate inputs, build the selected platforms with GoReleaser (macOS signed
-# and notarized with gon), then either create a draft release (Windows binaries attached as unsigned-<name>
-# for DevOps to sign) or, in Docker-only mode, push the image straight from the build. The draft carries
+# and notarized with gon), then create a draft release (Windows binaries attached as unsigned-<name>
+# for DevOps to sign); with create_release off it only builds (dry run, `dist` artifact). The draft carries
 # build-manifest.txt (tag, commit, ref, dev flag and the SHA-256 of every other draft asset), Cosign-signed in
 # the release environment; go-release-publish.yml refuses a draft that does not match it, then publishes it.
 # Dev runs (dev: true) sign nothing: Linux runner only, no manifest, Windows .exe under its real name,
 # checksums.txt generated here, and the release is published by this run as a prerelease that is never
-# `latest`; Docker (if on) pushes <tag> only, unsigned. On failure a draft (never a published release) is deleted.
+# `latest`. There is no Docker here; the image is pushed by go-release-publish.yml. On failure a draft (never a
+# published release) is deleted.
 
 on:
   workflow_call:
@@ -29,14 +30,9 @@ on:
         default: true
         type: boolean
       create_release:
-        description: "Create a GitHub release with the built assets (a draft unless dev)"
+        description: "Create a GitHub release with the built assets (a draft unless dev); off = build only"
         required: false
         default: true
-        type: boolean
-      docker:
-        description: "Docker image. Non-dev with create_release: pushed at publish; otherwise pushed by this run"
-        required: false
-        default: false
         type: boolean
       dev:
         description: "Test run: unsigned, published as a prerelease (never `latest`) by this run, may start from any ref"
@@ -55,14 +51,6 @@ on:
       goreleaser_version:
         required: false
         default: v2.20.2
-        type: string
-      docker_image:
-        required: false
-        default: ""
-        type: string
-      dockerhub_username:
-        required: false
-        default: ""
         type: string
       release_title_prefix:
         description: "Release title prefix (empty = repository name)"
@@ -92,8 +80,6 @@ on:
       SECRET_MANAGER_AWS_REGION:
         required: false
       SECRET_MANAGER_SECRET_NAME:
-        required: false
-      DOCKERHUB_OIDC_CONNECTIONID:
         required: false
     outputs:
       release_url:
@@ -135,12 +121,8 @@ jobs:
           LINUX: ${{ inputs.linux }}
           WINDOWS: ${{ inputs.windows }}
           MACOS: ${{ inputs.macos }}
-          CREATE_RELEASE: ${{ inputs.create_release }}
-          DOCKER: ${{ inputs.docker }}
           DEV: ${{ inputs.dev }}
           EXTRA_ASSETS: ${{ inputs.extra_assets }}
-          DOCKER_IMAGE: ${{ inputs.docker_image }}
-          DOCKERHUB_USERNAME: ${{ inputs.dockerhub_username }}
         run: |
           set -euo pipefail
           errors=()
@@ -150,14 +132,6 @@ jobs:
           [ "$WINDOWS" = "true" ] && goos+=("windows")
           [ "$MACOS" = "true" ]   && goos+=("darwin")
           [ "${#goos[@]}" -gt 0 ] || errors+=("Select at least one platform (linux, windows, macos).")
-
-          if [ "$DOCKER" = "true" ]; then
-            [ "$LINUX" = "true" ]       || errors+=("docker requires linux (the image is built from the Linux binaries).")
-            [ -n "$DOCKER_IMAGE" ]       || errors+=("docker requires docker_image.")
-            [ -n "$DOCKERHUB_USERNAME" ] || errors+=("docker requires dockerhub_username.")
-          elif [ "$CREATE_RELEASE" != "true" ]; then
-            errors+=("nothing to do: enable create_release and/or docker.")
-          fi
 
           read -r -a extras <<< "$EXTRA_ASSETS"
           for f in "${extras[@]}"; do
@@ -542,35 +516,9 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Docker-only runs, and dev runs with a release (after it is published). Non-dev releases push at publish.
-  # Binaries come from this run's dist artifact, the same bytes as the release assets.
-  docker:
-    name: Docker image
-    needs: [preflight, build, draft-release]
-    # draft-release is skipped without create_release, and a skipped need would skip this job
-    if: >-
-      !cancelled() && inputs.docker && (inputs.dev || !inputs.create_release) &&
-      needs.build.result == 'success' &&
-      (needs.draft-release.result == 'success' || needs.draft-release.result == 'skipped')
-    permissions:
-      contents: read       # checkout in the called workflow
-      id-token: write      # Docker Hub OIDC + AWS OIDC (Cosign keys, non-dev only)
-    uses: ./.github/workflows/go-release-docker.yml # zizmor: ignore[self-repository] local reusable workflow; becomes a pinned ref when moved to plugins-release-workflow
-    with:
-      tag: ${{ inputs.tag }}
-      docker_image: ${{ inputs.docker_image }}
-      push_latest: ${{ !inputs.dev }}
-      sign: ${{ !inputs.dev }}
-      binaries_from: artifact
-      dockerhub_username: ${{ inputs.dockerhub_username }}
-      linux_runner: ${{ inputs.linux_runner }}
-      release_environment: ${{ inputs.release_environment }}
-    # Same-repo workflow; it declares the secrets it reads.
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-
   cleanup:
     name: Delete draft release on failure
-    needs: [build, draft-release, docker]
+    needs: [build, draft-release]
     if: >-
       always() &&
       needs.draft-release.outputs.created == 'true' &&

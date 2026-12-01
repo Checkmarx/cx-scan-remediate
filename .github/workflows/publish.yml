@@ -1,7 +1,7 @@
 name: Publish
 
 # Stage 2 (non-dev releases only): after DevOps has signed the Windows binaries, verifies the draft and them,
-# publishes the draft release and optionally pushes the Docker image. See docs/RELEASING.md.
+# publishes the draft release and/or pushes the Docker image (publish: github | docker | both). See docs/RELEASING.md.
 
 on:
   workflow_dispatch:
@@ -10,10 +10,14 @@ on:
         description: "Tag of the draft release to publish"
         required: true
         type: string
-      docker:
-        description: "Push the Docker image from the published release"
-        type: boolean
-        default: false
+      publish:
+        description: "What to publish: github (release only), docker (image of an already published release), both"
+        type: choice
+        options:
+          - github
+          - docker
+          - both
+        default: github
 
 permissions: {}            # workflow default — deny all
 
@@ -28,10 +32,10 @@ jobs:
     uses: ./.github/workflows/go-release-publish.yml # zizmor: ignore[self-repository] local reusable workflow; becomes a pinned ref when moved to plugins-release-workflow
     permissions:
       contents: write      # publish the release
-      id-token: write      # AWS OIDC for Secrets Manager and Docker Hub
+      id-token: write      # AWS OIDC for Secrets Manager (Cosign keys), Docker Hub
     with:
       tag: ${{ inputs.tag }}
-      docker: ${{ inputs.docker }}
+      publish: ${{ inputs.publish }}
       docker_image: checkmarx/cx-scan-remediate
       dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
     secrets: inherit # zizmor: ignore[secrets-inherit] first-party reusable workflow in this repository

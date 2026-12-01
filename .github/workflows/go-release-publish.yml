@@ -7,7 +7,9 @@ name: Go release - publish
 # signed-<name>.exe uploaded by DevOps; it is checked (Authenticode chain, signer subject, and that it is the
 # same build once the signature is removed) and published as <name>.exe. checksums.txt is regenerated over
 # every asset. Then the draft is published and, optionally, the Docker image is pushed (and Cosign-signed)
-# from the published Linux binaries. Re-running on an already published release skips straight to Docker.
+# from the published Linux binaries. `publish` selects what runs: github (default; no Docker input or secret is
+# read), docker (release must already be published; no verification, image only; a published prerelease gets
+# <tag> only, unsigned), or both (publish, then Docker; an already published release goes straight to Docker).
 
 on:
   workflow_call:
@@ -16,11 +18,11 @@ on:
         description: "Tag of the draft release to publish"
         required: true
         type: string
-      docker:
-        description: "Push the Docker image from the published release"
+      publish:
+        description: "What to publish: github | docker | both"
         required: false
-        default: false
-        type: boolean
+        default: github
+        type: string
       docker_image:
         required: false
         default: ""
@@ -74,6 +76,7 @@ jobs:
       already_published: ${{ steps.state.outputs.already_published }}
       release_url: ${{ steps.publish.outputs.url || steps.state.outputs.url }}
       is_latest: ${{ steps.publish.outputs.is_latest || steps.latest.outputs.is_latest }}
+      is_prerelease: ${{ steps.state.outputs.is_prerelease }}
     steps:
       - name: Install Harden Runner
         uses: checkmarx/harden-runner-action@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
@@ -89,48 +92,39 @@ jobs:
           REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           TAG: ${{ inputs.tag }}
-          DOCKER: ${{ inputs.docker }}
-          DOCKER_IMAGE: ${{ inputs.docker_image }}
-          DOCKERHUB_USERNAME: ${{ inputs.dockerhub_username }}
+          PUBLISH: ${{ inputs.publish }}
           SIGNER_SUBJECT: ${{ inputs.windows_signer_subject }}
-          HAS_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN != '' }}
-          HAS_OIDC_CONNECTIONID: ${{ secrets.DOCKERHUB_OIDC_CONNECTIONID != '' }}
         run: |
           set -euo pipefail
+          case "$PUBLISH" in
+            github|docker|both) ;;
+            *) echo "::error::publish must be one of: github, docker, both"; exit 1 ;;
+          esac
           errors=()
           if [ "$REF" != "refs/heads/${DEFAULT_BRANCH}" ]; then
             errors+=("Releases must be published from the default branch (refs/heads/${DEFAULT_BRANCH}), not ${REF}.")
           fi
           # An empty subject would match any signer
           [ -n "$SIGNER_SUBJECT" ] || errors+=("windows_signer_subject must not be empty.")
-          # Docker runs after the release is published, so its preconditions are checked here
-          if [ "$DOCKER" = "true" ]; then
-            [ -n "$DOCKER_IMAGE" ]                || errors+=("docker requires docker_image.")
-            [ -n "$DOCKERHUB_USERNAME" ]          || errors+=("docker requires dockerhub_username.")
-            [ "$HAS_ROLE_ARN" = "true" ]          || errors+=("docker requires SECRET_MANAGER_ROLE_ARN (Cosign keys).")
-            [ "$HAS_OIDC_CONNECTIONID" = "true" ] || errors+=("docker requires DOCKERHUB_OIDC_CONNECTIONID.")
-          fi
           if [ "${#errors[@]}" -gt 0 ]; then
             printf '::error::%s\n' "${errors[@]}"
             exit 1
           fi
 
-          if ! state="$(gh release view "$TAG" --json isDraft,isPrerelease,url,assets 2>/dev/null)"; then
+          if ! state="$(gh release view "$TAG" --json isDraft,isPrerelease,url 2>/dev/null)"; then
             echo "::error::No release ${TAG}"
             exit 1
           fi
           is_draft="$(jq -r .isDraft <<< "$state")"
           is_prerelease="$(jq -r .isPrerelease <<< "$state")"
           url="$(jq -r .url <<< "$state")"
-          if [ "$DOCKER" = "true" ]; then
-            for a in cxscanremediate_linux_amd64 cxscanremediate_linux_arm64; do
-              jq -e --arg a "$a" 'any(.assets[]; .name == $a)' <<< "$state" > /dev/null \
-                || errors+=("docker requires ${a} on release ${TAG}.")
-            done
-          fi
-          # A draft's dev flag is checked against its signed build manifest later. A published prerelease is a
-          # dev build (published by the build run, from any ref): never push or sign its image here.
-          if [ "$is_draft" = "false" ] && [ "$is_prerelease" = "true" ]; then
+          if [ "$PUBLISH" = "docker" ]; then
+            # Image only: the release must be published already. A published prerelease is a dev build; its
+            # image is <tag> only and never signed (decided by the docker job inputs).
+            [ "$is_draft" = "false" ] || errors+=("Release ${TAG} is a draft; publish the release first (publish: github or both).")
+          elif [ "$is_draft" = "false" ] && [ "$is_prerelease" = "true" ]; then
+            # A draft's dev flag is checked against its signed build manifest later. A published prerelease is a
+            # dev build (published by the build run, from any ref): never push or sign its image here.
             errors+=("Release ${TAG} is a published prerelease (a dev build); Publish is for non-dev releases only")
           fi
           if [ "${#errors[@]}" -gt 0 ]; then
@@ -138,15 +132,57 @@ jobs:
             exit 1
           fi
           echo "url=${url}" >> "$GITHUB_OUTPUT"
+          # Only a published prerelease (a dev build) is treated as one; a draft is vetted by its manifest
           if [ "$is_draft" = "false" ]; then
+            echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
             echo "already_published=true" >> "$GITHUB_OUTPUT"
-            echo "Release ${TAG} is already published (${url}); skipping to Docker." >> "$GITHUB_STEP_SUMMARY"
+            echo "run_publish=false" >> "$GITHUB_OUTPUT"
+            if [ "$PUBLISH" = "github" ]; then
+              echo "::notice::Release ${TAG} is already published; nothing to do (publish: github)"
+            else
+              echo "Release ${TAG} is already published (${url}); skipping to Docker." >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
             echo "already_published=false" >> "$GITHUB_OUTPUT"
+            echo "run_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Only for docker and both: in github mode no Docker input or secret is read. Runs before the release is touched.
+      - name: Check Docker preconditions
+        if: inputs.publish == 'docker' || inputs.publish == 'both'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          DOCKER_IMAGE: ${{ inputs.docker_image }}
+          DOCKERHUB_USERNAME: ${{ inputs.dockerhub_username }}
+          HAS_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN != '' }}
+          HAS_AWS_REGION: ${{ secrets.SECRET_MANAGER_AWS_REGION != '' }}
+          HAS_OIDC_CONNECTIONID: ${{ secrets.DOCKERHUB_OIDC_CONNECTIONID != '' }}
+          IS_PRERELEASE: ${{ steps.state.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          errors=()
+          [ -n "$DOCKER_IMAGE" ]                || errors+=("publish docker requires docker_image.")
+          [ -n "$DOCKERHUB_USERNAME" ]          || errors+=("publish docker requires dockerhub_username.")
+          # A published prerelease is a dev build: its image is unsigned, so no Cosign keys are needed
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            [ "$HAS_ROLE_ARN" = "true" ]   || errors+=("publish docker requires SECRET_MANAGER_ROLE_ARN (Cosign keys).")
+            [ "$HAS_AWS_REGION" = "true" ] || errors+=("publish docker requires SECRET_MANAGER_AWS_REGION (Cosign keys).")
+          fi
+          [ "$HAS_OIDC_CONNECTIONID" = "true" ] || errors+=("publish docker requires DOCKERHUB_OIDC_CONNECTIONID.")
+          if [ "${#errors[@]}" -eq 0 ]; then
+            names="$(gh release view "$TAG" --json assets -q '.assets[].name')"
+            grep -qxF -- cxscanremediate_linux_amd64 <<< "$names"               || errors+=("publish docker requires cxscanremediate_linux_amd64 on release ${TAG}.")
+          fi
+          if [ "${#errors[@]}" -gt 0 ]; then
+            printf '::error::%s\n' "${errors[@]}"
+            exit 1
           fi
 
       - name: Configure AWS Credentials for Secrets Manager
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         uses: step-security/configure-aws-credentials@169c21e4c75dca522fb69a37bfdb5d8d634b9da4 # v6.3.0
         with:
           role-to-assume: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
@@ -155,7 +191,7 @@ jobs:
 
       # Publish only verifies the build manifest, so it needs the public key alone
       - name: Fetch Cosign public key from AWS Secrets Manager
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         uses: step-security/aws-secretsmanager-get-secrets@102b6b2a2528747bcc321bb99ef326d8be7ef58f # v3.0.1
         with:
           secret-ids: |
@@ -163,7 +199,7 @@ jobs:
 
       # Checked before the release is touched
       - name: Validate Cosign public key
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         run: |
           set -euo pipefail
           tmp_pub="$(mktemp)"
@@ -176,18 +212,18 @@ jobs:
           echo "Cosign public key looks structurally valid."
 
       - name: Install Cosign
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         uses: step-security/cosign-installer@8c02650536457a1c912424ab6cb9734aa3eceb56 # v4.1.1
 
       - name: Install osslsigncode
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         run: |
           set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -y -q osslsigncode
 
       - name: Download draft assets
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -211,7 +247,7 @@ jobs:
       # that failed after uploading: checksums.txt (regenerated) and X.exe next to its unsigned-X.exe
       # (replaced by the verified file).
       - name: Verify build manifest
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         env:
           TAG: ${{ inputs.tag }}
           ASSETS_DIR: ${{ runner.temp }}/release-assets
@@ -276,7 +312,7 @@ jobs:
       # No signed anchor covers a signed X.exe left by an earlier run (the build manifest lists only the unsigned
       # bytes), so recovery is re-uploading the drop-offs. A second check after "Verify build manifest".
       - name: Check for unverified Windows binaries
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         env:
           TAG: ${{ inputs.tag }}
           ASSETS_DIR: ${{ runner.temp }}/release-assets
@@ -297,7 +333,7 @@ jobs:
       # subject and, with its signature removed, is byte-identical to unsigned-X.exe. It is renamed to X.exe.
       # CA_FILE is for local tests only.
       - name: Verify Windows signatures
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         env:
           TAG: ${{ inputs.tag }}
           SIGNER_SUBJECT: ${{ inputs.windows_signer_subject }}
@@ -352,7 +388,7 @@ jobs:
       # build-manifest.txt(.sig) stay on the release and are covered too (removing them before publishing would
       # leave a failed run unrecoverable; removing them after breaks on immutable releases)
       - name: Generate checksums.txt
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         env:
           ASSETS_DIR: ${{ runner.temp }}/release-assets
         run: |
@@ -370,7 +406,7 @@ jobs:
           cat checksums.txt
 
       - name: Upload signed files and remove drop-offs
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -392,7 +428,7 @@ jobs:
           done <<< "$names"
 
       - name: Check final asset list
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -416,7 +452,7 @@ jobs:
 
       - name: Publish release
         id: publish
-        if: steps.state.outputs.already_published == 'false'
+        if: steps.state.outputs.run_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -453,17 +489,20 @@ jobs:
           echo "url=${url}" >> "$GITHUB_OUTPUT"
           echo "### Published ${TAG}: ${url}" >> "$GITHUB_STEP_SUMMARY"
 
-      # Re-run on an already published release: an older tag must not move Docker `latest` back to it
+      # Already published (docker mode, or a both re-run): an older tag, or a prerelease, must not move Docker `latest`
       - name: Check whether the tag is the latest release
         id: latest
-        if: steps.state.outputs.already_published == 'true'
+        if: steps.state.outputs.already_published == 'true' && inputs.publish != 'github'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
+          IS_PRERELEASE: ${{ steps.state.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          if latest="$(gh api "repos/${GH_REPO}/releases/latest" -q .tag_name 2>/dev/null)"; then
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+          elif latest="$(gh api "repos/${GH_REPO}/releases/latest" -q .tag_name 2>/dev/null)"; then
             if [ "$latest" = "$TAG" ]; then echo "is_latest=true"; else echo "is_latest=false"; fi >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Could not look up the latest release; Docker \`latest\` is not moved"
@@ -473,7 +512,7 @@ jobs:
   docker:
     name: Docker image
     needs: verify-and-publish
-    if: inputs.docker && needs.verify-and-publish.result == 'success'
+    if: inputs.publish != 'github' && needs.verify-and-publish.result == 'success'
     permissions:
       contents: read       # checkout and release download in the called workflow
       id-token: write      # Docker Hub OIDC + AWS OIDC (Cosign keys)
@@ -481,8 +520,8 @@ jobs:
     with:
       tag: ${{ inputs.tag }}
       docker_image: ${{ inputs.docker_image }}
-      push_latest: ${{ needs.verify-and-publish.outputs.is_latest == 'true' }}
-      binaries_from: release
+      push_latest: ${{ needs.verify-and-publish.outputs.is_latest == 'true' && needs.verify-and-publish.outputs.is_prerelease != 'true' }}
+      sign: ${{ needs.verify-and-publish.outputs.is_prerelease != 'true' }}
       dockerhub_username: ${{ inputs.dockerhub_username }}
       linux_runner: ${{ inputs.linux_runner }}
       release_environment: ${{ inputs.release_environment }}

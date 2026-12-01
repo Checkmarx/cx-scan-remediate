@@ -1,19 +1,31 @@
 # Releasing
 
-Two manual workflows (Actions tab), run from the default branch: **Release** (build, draft) then **Publish**
-(GitHub release and/or Docker image, chosen by `publish`). Docker is only ever pushed by **Publish**.
+Two manual workflows (Actions tab), run from the default branch: **Release** (build and release) and **Publish**
+(finishes a release with Windows, and/or pushes the Docker image). Docker is only ever pushed by **Publish**.
 Anyone with write access can start them. Tags are semantic versions without `v` (`1.2.0`, `1.2.0-rc.1`).
-A dev run (`dev` on, the default) is a single **Release** run from any branch; see [Dev runs](#dev-runs).
+
+## Release shapes
+
+The `dev` and `windows` inputs of **Release** pick one of three shapes:
+
+| Shape | Inputs | What happens | Publish needed? |
+|---|---|---|---|
+| Dev | `dev` on (default) | One run, any branch, nothing signed. Published as a **prerelease**, never `latest`. See [Dev runs](#dev-runs) | Only for a dev Docker image |
+| Real without Windows | `dev` off, `windows` off | One run, default branch only. Builds Linux and/or macOS, attaches `checksums.txt`, and **publishes immediately** as a normal release, marked `latest` unless the tag is below the current latest. No build manifest, no Cosign, no Secrets Manager in the release job. The approval of the `release` environment on the release job is the publish gate | Only for the Docker image (`publish: docker`) |
+| Real with Windows | `dev` off, `windows` on | Draft release with a Cosign-signed `build-manifest.txt` and the Windows binary as `unsigned-*`; DevOps signs it; **Publish** verifies and publishes | Yes: `github` or `both` |
 
 ## Prerequisites (one-off, DevOps)
 
-- [ ] `release` environment with secrets `SECRET_MANAGER_ROLE_ARN`, `SECRET_MANAGER_AWS_REGION`,
-      `SECRET_MANAGER_SECRET_NAME` (Apple cert P12 + password, `AC_USER`, `AC_PASSWORD`),
-      `ECHO_LIBRARIES_ACCESS_KEY` (Go module proxy; without it the build uses `proxy.golang.org`). The role must
-      also read the Cosign keys `cosign/private_key`, `cosign/public_key` and `cosign/password`: Release (non-dev)
-      signs `build-manifest.txt` with them, Publish `github` or `both` verifies it, and Publish `docker` or `both`
-      signs the image. So non-dev Release and Publish need `SECRET_MANAGER_ROLE_ARN` and
-      `SECRET_MANAGER_AWS_REGION` even without macOS. Dev Release needs no Cosign key and no Apple secrets.
+- [ ] `release` environment with secrets, by release shape:
+  - macOS builds that are not dev (signing and notarization): `SECRET_MANAGER_ROLE_ARN`,
+    `SECRET_MANAGER_AWS_REGION`, `SECRET_MANAGER_SECRET_NAME` (Apple cert P12 + password, `AC_USER`, `AC_PASSWORD`).
+  - Real release **with Windows** (Release signs `build-manifest.txt`, Publish `github` or `both` verifies it): the
+    role must also read the Cosign keys `cosign/private_key`, `cosign/public_key` and `cosign/password`, so
+    `SECRET_MANAGER_ROLE_ARN` and `SECRET_MANAGER_AWS_REGION` are needed even without macOS.
+  - Docker images (Publish `docker` or `both`, not a dev prerelease): the same role and Cosign keys, to sign the image.
+  - Real release **without Windows**: no Cosign key and no Secrets Manager access in the release job. A Linux-only
+    release needs no release secret at all; with macOS it needs the Apple secrets above. Dev needs neither.
+  - `ECHO_LIBRARIES_ACCESS_KEY` (Go module proxy; without it the build uses `proxy.golang.org`).
 - [ ] Only for Publish `docker` or `both`: environment secret `DOCKERHUB_OIDC_CONNECTIONID`, repo variable
       `DOCKERHUB_USERNAME`, and the Docker Hub repository `checkmarx/cx-scan-remediate` with push rights for the
       OIDC connection. The image is linux/amd64 only (no arm64 binary is needed). Release and Publish `github` never read them.
@@ -21,7 +33,8 @@ A dev run (`dev` on, the default) is a single **Release** run from any branch; s
       branch, and those builds run in this environment. The environment holds the Cosign signing key, the Apple
       certificate and the Docker Hub push connection. Without a reviewer, anyone with write access could run
       modified workflow code from a branch with those secrets, and that includes signing a forged build
-      manifest. Expect approvals for each job that uses the environment: build, release, publish and Docker.
+      manifest. Expect approvals for each job that uses the environment: build, release, publish and Docker. For a
+      real release without Windows the approval of the release job is the only gate before it is published.
 - [ ] Scope the AWS role's trust policy to the environment:
       `token.actions.githubusercontent.com:sub` = `repo:Checkmarx/cx-scan-remediate:environment:release`.
 - [ ] `STEP_SECURITY_API_KEY` as a **repo or org-level** secret, not environment-only: the preflight and cleanup
@@ -32,16 +45,20 @@ A dev run (`dev` on, the default) is a single **Release** run from any branch; s
 ## Cut a release
 
 1. Actions > **Release** > Run workflow (branch: default branch). Set `tag`; turn `dev` **off** for a real
-   release. Leave the platforms on. `create_release` off is a build-only dry run (artifacts, no release).
-2. Watch the run and approve its `release` environment jobs. It builds Linux/Windows/macOS (macOS signed and
-   notarized). It then creates a **draft** release with `build-manifest.txt` and `build-manifest.txt.sig`: the
-   tag, commit, ref, dev flag and SHA-256 of every draft asset, signed with Cosign.
+   release. Choose the platforms. `create_release` off is a build-only dry run (artifacts, no release).
+2. Watch the run and approve its `release` environment jobs. It builds the selected platforms (macOS signed and
+   notarized).
+   - **Without Windows**: the release job creates a draft, attaches every asset and `checksums.txt`, then publishes
+     it as a normal release (`latest` unless the tag is below the current latest). You are done, unless you want the
+     Docker image: run **Publish** with `docker` (below). `publish: github` then reports "already published".
+   - **With Windows**: the release job creates a **draft** with `build-manifest.txt` and `build-manifest.txt.sig`:
+     the tag, commit, ref, dev flag and SHA-256 of every draft asset, signed with Cosign. Continue with steps 3-4.
 3. Hand the Windows binary to DevOps (next section). Do not publish by hand.
 4. Run **Publish** (below) with `github`, or `both` to push the Docker image too.
 
 ## DevOps signing hand-off
 
-DevOps needs write access to this repo.
+Only for a real release with Windows. DevOps needs write access to this repo.
 
 1. Open the draft release (Releases page) and download `unsigned-cxscanremediate_windows_amd64.exe`.
    Compare its SHA256 with the one in the Release run's summary; stop if it differs.
@@ -50,11 +67,14 @@ DevOps needs write access to this repo.
 
 ## Publish
 
-Actions > **Publish** > Run workflow (branch: default branch): same `tag`, and `publish`:
+Actions > **Publish** > Run workflow (branch: default branch): same `tag`, and `publish`. Publish is needed for a real
+release with Windows (to verify and publish the draft) and for any Docker image; a real release without Windows or a dev
+release is already published by Release.
+
 
 | `publish` | What runs |
 |---|---|
-| `github` (default) | verifies and publishes the draft release. No Docker input or secret is used |
+| `github` (default) | verifies and publishes the draft release (real with Windows). No Docker input or secret is used. An already published release (real without Windows) reports "already published; nothing to do" |
 | `both` | the same, then pushes and signs the Docker image. A release that is already published goes straight to Docker |
 | `docker` | pushes the image of an already **published** release (a draft is refused: "publish the release first"). Nothing is verified or published, no manifest key is read |
 
@@ -92,7 +112,7 @@ Publish refuses, before publishing anything:
 
 ## Dev runs
 
-Run **Release** with `dev` on (the default), from any branch. One run does everything and signs nothing:
+Run **Release** with `dev` on (the default), from any branch. One run does everything and signs nothing (any `windows` value):
 - builds on the Linux runner only; macOS is cross-compiled, not signed or notarized;
 - attaches `cxscanremediate_windows_amd64.exe` under its real name (unsigned, no DevOps hand-off);
 - generates `checksums.txt` over every asset; there is no build manifest;
@@ -124,8 +144,8 @@ temporary directory holding only the Dockerfile and that binary. It then runs `d
 |---|---|---|
 | preflight | nothing created | fix inputs, re-run Release |
 | build / notarization | nothing created | re-run Release |
-| manifest signing (release job, non-dev) | nothing created (signed before the draft) | fix the Cosign secrets, re-run Release |
-| release creation (dev or non-dev) | a leftover draft is deleted by cleanup | re-run Release |
+| manifest signing (release job, real with Windows) | nothing created (signed before the draft) | fix the Cosign secrets, re-run Release |
+| release creation or publishing (any shape) | a leftover draft is deleted by cleanup; a published release is never deleted | re-run Release |
 | dev Docker (Publish `docker`) | dev prerelease published and final | re-run Publish with `docker` |
 | bad or wrong Windows file | draft unchanged | DevOps re-uploads `signed-*`, re-run Publish |
 | Publish failed before uploading | draft unchanged | fix the cause, re-run Publish |
@@ -143,7 +163,7 @@ sha256sum -c checksums.txt --ignore-missing
 ```
 
 Releases carry no Cosign signature for the files: the Windows binary is Authenticode-signed and the macOS
-binary is signed and notarized (non-dev releases). Non-dev Docker images are signed with Cosign; verify them
+binary is signed and notarized (non-dev releases); a release without Windows has no Windows binary. Non-dev Docker images are signed with Cosign; verify them
 with the repo's Cosign public key (Secrets Manager `cosign/public_key`, ask DevOps for the PEM, saved as
 `cosign.pub`):
 

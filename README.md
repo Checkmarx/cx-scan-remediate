@@ -28,6 +28,8 @@ Find, triage and fix security findings automatically in your CI/CD pipeline.
 
 See the [Usage Guide](docs/usage.md) for setup, configuration and examples.
 
+Maintainers: see [Releasing](docs/RELEASING.md) to cut and verify a release.
+
 ## Contributing
 
 We welcome contributions. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our

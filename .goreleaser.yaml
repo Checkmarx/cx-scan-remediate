@@ -1,3 +1,4 @@
+# Templated build `skip` is supported by GoReleaser v2.20.2 (verified with `goreleaser check`); no yq filtering needed.
 version: 2
 
 project_name: cxscanremediate
@@ -8,6 +9,7 @@ builds:
     goos: [linux]
     goarch: [amd64, arm64]
     binary: cxscanremediate
+    skip: '{{ ne .Env.RELEASE_BUILD_LINUX "true" }}'
     env:
       - CGO_ENABLED=0
   - id: windows
@@ -15,26 +17,40 @@ builds:
     goos: [windows]
     goarch: [amd64]
     binary: cxscanremediate
+    skip: '{{ ne .Env.RELEASE_BUILD_WINDOWS "true" }}'
+    env:
+      - CGO_ENABLED=0
+  - id: darwin
+    main: ./cmd/cxscanremediate
+    goos: [darwin]
+    goarch: [amd64, arm64]
+    binary: cxscanremediate
+    skip: '{{ ne .Env.RELEASE_BUILD_DARWIN "true" }}'
     env:
       - CGO_ENABLED=0
 
+# Merge the two darwin builds into one fat binary (cxscanremediate_darwin_all)
+universal_binaries:
+  - id: darwin
+    ids: [darwin]
+    name_template: cxscanremediate
+    replace: true
+    hooks:
+      # Sign + notarize with gon only on the macOS runner (RELEASE_SIGN_MACOS=true)
+      post:
+        - bash -c '[ "$RELEASE_SIGN_MACOS" = "true" ] || exit 0; envsubst < gonMac.hcl > /tmp/gonMac.hcl && gon /tmp/gonMac.hcl'
+
 archives:
-  - id: zips
-    formats: [zip]
-    ids: [linux, windows]
+  - id: tarballs
+    formats: [tar.gz]
+    ids: [linux, darwin]
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
   # Raw binaries named cxscanremediate_<os>_<arch> (".exe" is appended on Windows); these are
   # what scan_and_check.sh downloads, after detecting the platform
   - id: bin
     formats: [binary]
-    ids: [linux, windows]
+    ids: [linux, windows, darwin]
     name_template: "{{ .Binary }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:
   name_template: "checksums.txt"
-
-release:
-  # Attach the CI helper script to the release alongside the binaries
-  extra_files:
-    - glob: ./scan_and_check.sh
-    - glob: ./scan_and_check.ps1

@@ -29,7 +29,7 @@ builds:
     env:
       - CGO_ENABLED=0
 
-# Merge the two darwin builds into one fat binary (cxscanremediate_darwin_all)
+# Merge the two darwin builds into one fat binary (dist/darwin_darwin_all/cxscanremediate, archived as darwin_universal)
 universal_binaries:
   - id: darwin
     ids: [darwin]
@@ -40,17 +40,27 @@ universal_binaries:
       post:
         - bash -c '[ "$RELEASE_SIGN_MACOS" = "true" ] || exit 0; envsubst < gonMac.hcl > /tmp/gonMac.hcl && gon /tmp/gonMac.hcl'
 
+# Same shape as Checkmarx/ast-cli: cxscanremediate_<ver>_<os>_<arch> plus an unversioned copy, amd64 written
+# x64 and the darwin universal binary as universal; tar.gz, zip on Windows; the binary and LICENSE.txt only.
 archives:
-  - id: tarballs
-    formats: [tar.gz]
-    ids: [linux, darwin]
-    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
-  # Raw binaries named cxscanremediate_<os>_<arch> (".exe" is appended on Windows); these are
-  # what scan_and_check.sh downloads, after detecting the platform
-  - id: bin
-    formats: [binary]
+  - id: versioned
     ids: [linux, windows, darwin]
-    name_template: "{{ .Binary }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE.txt
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ if eq .Arch "amd64" }}x64{{ else if eq .Arch "all" }}universal{{ else }}{{ .Arch }}{{ end }}'
+  - id: unversioned
+    ids: [linux, windows, darwin]
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE.txt
+    name_template: '{{ .ProjectName }}_{{ .Os }}_{{ if eq .Arch "amd64" }}x64{{ else if eq .Arch "all" }}universal{{ else }}{{ .Arch }}{{ end }}'
 
 checksum:
-  name_template: "checksums.txt"
+  name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"

@@ -4,16 +4,19 @@ name: Go release - build
 # and notarized with gon), then create the GitHub release; with create_release off it only builds (dry run,
 # `dist` artifact). Three release shapes, told apart by `dev` and `windows`:
 #   - dev (dev: true): Linux runner only, nothing signed, no manifest; one run publishes a prerelease that is
-#     never `latest`; Windows .exe under its real name.
+#     never `latest`; Windows zips under their real names.
 #   - real without Windows (dev: false, windows: false): one run publishes a normal release, marked `latest`
 #     unless the tag is below the current latest; no manifest, no Cosign, no Secrets Manager in the release job.
-#   - real with Windows (dev: false, windows: true): a DRAFT with the Windows binary attached as unsigned-<name>
-#     for DevOps to sign, and build-manifest.txt (tag, commit, ref, dev flag and SHA-256 of every other draft
-#     asset), Cosign-signed in the release environment; go-release-publish.yml refuses a draft that does not
-#     match it, then publishes it.
-# The single-run shapes (dev, or real without Windows) attach checksums.txt, generated here, and publish in this
-# run. There is no Docker here; the image is pushed by go-release-publish.yml. On failure a draft (never a
-# published release) is deleted.
+#   - real with Windows (dev: false, windows: true): a DRAFT with the raw Windows binary attached as
+#     unsigned-cxscanremediate_windows_amd64.exe for DevOps to sign, the Windows zips as unsigned-<zip name>, and
+#     build-manifest.txt (tag, commit, ref, dev flag and SHA-256 of every other draft asset), Cosign-signed in the
+#     release environment; go-release-publish.yml refuses a draft that does not match it, re-packs the zips with
+#     the signed binary, then publishes it.
+# Assets have Checkmarx/ast-cli's shape: cxscanremediate_<ver>_<os>_<arch>.tar.gz (.zip on Windows) and an
+# unversioned copy of each (<ver> = tag without a leading v); no raw binaries. The single-run shapes (dev, or real
+# without Windows) attach cxscanremediate_<ver>_checksums.txt, generated here, and publish in this run. There
+# is no Docker here; the image is pushed by go-release-publish.yml. On failure a draft (never a published
+# release) is deleted.
 
 on:
   workflow_call:
@@ -300,8 +303,8 @@ jobs:
         if: inputs.macos && !inputs.dev
         run: |
           set -euo pipefail
-          bin="$(jq -r '.[] | select(.type == "Binary" and .name == "cxscanremediate_darwin_all") | .path' dist/artifacts.json | head -n 1)"
-          [ -n "$bin" ] && [ -f "$bin" ] || { echo "::error::cxscanremediate_darwin_all not found in dist/artifacts.json"; exit 1; }
+          bin="$(jq -r '.[] | select(.type == "Binary" and .goos == "darwin" and .goarch == "all") | .path' dist/artifacts.json | head -n 1)"
+          [ -n "$bin" ] && [ -f "$bin" ] || { echo "::error::The darwin universal binary was not found in dist/artifacts.json"; exit 1; }
           codesign --verify --strict --verbose=2 "$bin"
           info="$(codesign -dvv "$bin" 2>&1)"
           echo "$info"
@@ -320,9 +323,9 @@ jobs:
           set -euo pipefail
           failed=false
           for goos in ${GOOS_LIST//,/ }; do
-            count="$(jq --arg g "$goos" '[.[] | select(.type == "Binary" and (.name | startswith("cxscanremediate_")) and .goos == $g)] | length' dist/artifacts.json)"
+            count="$(jq --arg g "$goos" '[.[] | select(.type == "Archive" and .goos == $g)] | length' dist/artifacts.json)"
             if [ "$count" -eq 0 ]; then
-              echo "::error::No ${goos} binary was built; check builds in ${GR_CONFIG}"
+              echo "::error::No ${goos} archive was built; check builds and archives in ${GR_CONFIG}"
               failed=true
             fi
           done
@@ -386,47 +389,75 @@ jobs:
 
       - name: Stage release assets
         env:
+          TAG: ${{ inputs.tag }}
           EXTRA_ASSETS: ${{ inputs.extra_assets }}
           SINGLE_RUN: ${{ inputs.dev || !inputs.windows }}
         run: |
           set -euo pipefail
-          # Stage under the asset names (raw binaries share their path with the build output).
-          # Manifest release: Windows binaries become unsigned-<name> drop-offs and checksums.txt is generated at publish.
+          # Every archive, under its asset name. Manifest release: the Windows zips become unsigned-<name> and the
+          # raw Windows binary unsigned-cxscanremediate_windows_amd64.exe (DevOps signs the .exe, Publish re-packs
+          # the zips with it); the checksums file is then generated at publish.
           stage="${RUNNER_TEMP}/assets"
           mkdir -p "$stage"
+          manifest=true; [ "$SINGLE_RUN" = "true" ] && manifest=false
           while IFS=$'\t' read -r type goos name path; do
-            if [ "$type" = "Binary" ] && [ "$goos" = "windows" ] && [ "$SINGLE_RUN" != "true" ]; then
+            if [ "$type" = "Binary" ]; then
+              name="unsigned-cxscanremediate_windows_amd64.exe"
+            elif [ "$goos" = "windows" ] && [ "$manifest" = "true" ]; then
               name="unsigned-${name}"
             fi
+            [ ! -e "${stage}/${name}" ] || { echo "::error::Two build outputs map to the asset ${name}"; exit 1; }
             cp "$path" "${stage}/${name}"
-          done < <(jq -r '.[]
-            | select((.type == "Binary" and (.name | startswith("cxscanremediate_"))) or .type == "Archive")
+          done < <(jq -r --arg manifest "$manifest" '.[]
+            | select(.type == "Archive"
+                or ($manifest == "true" and .type == "Binary" and .goos == "windows" and .goarch == "amd64"))
             | [.type, (.goos // "-"), .name, .path] | @tsv' dist/artifacts.json)
           # The process substitution hides jq failures from set -e, so check the result
           built=("$stage"/*)
           [ -e "${built[0]}" ] || { echo "::error::No release assets found in dist/artifacts.json"; exit 1; }
+          if [ "$manifest" = "true" ] && [ ! -f "${stage}/unsigned-cxscanremediate_windows_amd64.exe" ]; then
+            echo "::error::No Windows binary in dist/artifacts.json for DevOps to sign"
+            exit 1
+          fi
+          # Consumers build the names from the tag: GoReleaser's version must be the tag without a leading v, and
+          # each versioned archive needs its unversioned copy
+          ver="${TAG#v}"; versioned=0; other=0
+          for a in "${built[@]}"; do
+            case "${a##*/}" in
+              *.exe) ;;
+              cxscanremediate_"${ver}"_*|unsigned-cxscanremediate_"${ver}"_*) versioned=$((versioned + 1)) ;;
+              *) other=$((other + 1)) ;;
+            esac
+          done
+          if [ "$versioned" -eq 0 ] || [ "$versioned" -ne "$other" ]; then
+            echo "::error::Expected every archive as cxscanremediate_${ver}_<os>_<arch> plus an unversioned copy (${versioned} versioned, ${other} other); check archives in the GoReleaser config"
+            exit 1
+          fi
 
           read -r -a extras <<< "$EXTRA_ASSETS"
           for f in "${extras[@]}"; do
             [ -f "$f" ] || { echo "::error::extra asset not found: $f"; exit 1; }
             cp "$f" "${stage}/"
           done
-          # Names go into build-manifest.txt / checksums.txt and the step summary
+          # Names go into build-manifest.txt / the checksums file and the step summary
           if ls -A "$stage" | grep -qvE '^[A-Za-z0-9._-]+$'; then
             echo "::error::A staged asset name has characters outside [A-Za-z0-9._-]"
             exit 1
           fi
 
       # Single-run release only. Covers every asset, extra assets included ("<hash>  <name>", the format
-      # go-release-docker.yml expects)
-      - name: Write checksums.txt
+      # go-release-docker.yml and the scan scripts expect)
+      - name: Write checksums file
         if: inputs.dev || !inputs.windows
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           stage="${RUNNER_TEMP}/assets"
-          (cd "$stage" && sha256sum --text -- *) > "${RUNNER_TEMP}/checksums.txt"
-          mv "${RUNNER_TEMP}/checksums.txt" "$stage/"
-          cat "$stage/checksums.txt"
+          sums="cxscanremediate_${TAG#v}_checksums.txt"
+          (cd "$stage" && sha256sum --text -- *) > "${RUNNER_TEMP}/${sums}"
+          mv "${RUNNER_TEMP}/${sums}" "$stage/"
+          cat "$stage/${sums}"
 
       - name: Configure AWS Credentials for Secrets Manager
         if: ${{ !inputs.dev && inputs.windows }}
@@ -505,6 +536,7 @@ jobs:
             if [ "$DEV" = "true" ]; then
               flags=(--prerelease --latest=false)
             else
+              marked="marked latest"
               # A tag below the current latest (e.g. a patch of an older line) must not take `latest`; same rule
               # as go-release-publish.yml: sort -V, leading v ignored, "-" as "~" so 1.2.0-rc.1 < 1.2.0.
               err="$(mktemp)"; trap 'rm -f "$err"' EXIT
@@ -519,10 +551,12 @@ jobs:
               if [ "$lookup" = "failed" ]; then
                 echo "::warning::Could not look up the current latest release; publishing ${TAG} without marking it latest"
                 flags=(--latest=false)
+                marked="not marked latest (latest release lookup failed; set latest by hand)"
               elif [ -n "$latest" ] \
                 && [ "$(printf '%s\n%s\n' "$(ver "$latest")" "$(ver "$TAG")" | sort -V | tail -n 1)" != "$(ver "$TAG")" ]; then
                 echo "::warning::${TAG} is lower than the current latest release ${latest}; publishing it without marking it latest"
                 flags=(--latest=false)
+                marked="not marked latest (${latest} is higher)"
               else
                 flags=(--latest)
               fi
@@ -537,7 +571,7 @@ jobs:
               if [ "$DEV" = "true" ]; then
                 echo "### Dev prerelease published (unsigned, not latest): ${url}"
               else
-                echo "### Release published (${flags[*]}): ${url}"
+                echo "### Release published, ${marked}: ${url}"
               fi
               for a in "${assets[@]}"; do echo "- \`${a##*/}\`"; done
             } >> "$GITHUB_STEP_SUMMARY"
@@ -546,7 +580,8 @@ jobs:
           {
             echo "### Draft release created: ${url}"
             for a in "${assets[@]}"; do echo "- \`${a##*/}\`"; done
-            for a in "$stage"/unsigned-*; do
+            # Only the raw .exe is signed; Publish re-packs the unsigned-*.zip drop-offs with the signed file
+            for a in "$stage"/unsigned-*.exe; do
               [ -e "$a" ] || continue
               file="${a##*/}"
               echo ""
@@ -554,6 +589,7 @@ jobs:
               echo "1. Download \`${file}\` from the draft release above."
               echo "   SHA256: \`$(sha256sum "$a" | awk '{print $1}')\`"
               echo "2. Sign it, then upload the signed file to the same draft as \`signed-${file#unsigned-}\`."
+              echo "   Leave the unsigned-*.zip files alone: Publish re-packs them with the signed binary."
               echo "3. Run the publish workflow for \`${TAG}\`."
             done
           } >> "$GITHUB_STEP_SUMMARY"

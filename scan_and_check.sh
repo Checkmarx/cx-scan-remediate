@@ -65,6 +65,18 @@ if [ -n "$cacert" ] && [ ! -f "$cacert" ]; then
     echo "CXSR_CA_CERT file not found: $cacert" >&2
     exit 2
 fi
+# CXSR_VERSION ends up in a URL and a file name, so only a release tag is accepted
+if [ -n "${CXSR_VERSION:-}" ]; then
+    case "$CXSR_VERSION" in
+        *"
+"*) bad_version=1 ;;
+        *) printf '%s\n' "$CXSR_VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' && bad_version="" || bad_version=1 ;;
+    esac
+    if [ -n "$bad_version" ]; then
+        echo "CXSR_VERSION must be a release tag such as v0.0.11 or 1.2.0-rc.1" >&2
+        exit 2
+    fi
+fi
 
 # A directory given in CXSR_WORKDIR is kept (it is the caller's); a temporary one is removed on exit.
 if [ -n "${CXSR_WORKDIR:-}" ]; then
@@ -133,7 +145,7 @@ run_cx() {
 # --- Platform --------------------------------------------------------------
 # Pick the AST CLI and tool assets for this machine, and fail early on anything else.
 case "$(uname -s)/$(uname -m)" in
-    Linux/x86_64|Linux/amd64) cli_platform=linux_x64;   tool_platform=linux_amd64 ;;
+    Linux/x86_64|Linux/amd64) cli_platform=linux_x64;   tool_platform=linux_x64 ;;
     Linux/aarch64|Linux/arm64) cli_platform=linux_arm64; tool_platform=linux_arm64 ;;
     *)
         echo "Unsupported platform $(uname -s)/$(uname -m): this script supports Linux on x86_64 and arm64 only" >&2
@@ -182,13 +194,19 @@ if [ -z "$CXSR_VERSION" ]; then
     CXSR_VERSION=$(latest_tag "$release_repo") || { echo "The threshold failure stands" >&2; exit "$scan_rc"; }
 fi
 tool_base="https://github.com/$release_repo/releases/download/$CXSR_VERSION"
-tool_asset="cxscanremediate_${tool_platform}"
-if ! download -fsSL "$tool_base/$tool_asset" -o "$WORKDIR/cxscanremediate" ||
-   ! download -fsSL "$tool_base/checksums.txt" -o "$WORKDIR/tool_checksums.txt"; then
+# Asset names carry the version without a leading v (cxscanremediate_1.2.3_linux_x64.tar.gz)
+tool_ver="${CXSR_VERSION#v}"
+tool_asset="cxscanremediate_${tool_ver}_${tool_platform}.tar.gz"
+if ! download -fsSL "$tool_base/$tool_asset" -o "$WORKDIR/$tool_asset" ||
+   ! download -fsSL "$tool_base/cxscanremediate_${tool_ver}_checksums.txt" -o "$WORKDIR/tool_checksums.txt"; then
     echo "Could not download cxscanremediate; the threshold failure stands" >&2
     exit "$scan_rc"
 fi
-verify_checksum "$WORKDIR/cxscanremediate" "$WORKDIR/tool_checksums.txt" "$tool_asset"
+verify_checksum "$WORKDIR/$tool_asset" "$WORKDIR/tool_checksums.txt" "$tool_asset"
+if ! tar -xzf "$WORKDIR/$tool_asset" -C "$WORKDIR" cxscanremediate; then
+    echo "Could not unpack cxscanremediate from $tool_asset" >&2
+    exit 3
+fi
 chmod +x "$WORKDIR/cxscanremediate"
 
 # The tool reads its whole configuration from the environment (the CXSR_* variables above and

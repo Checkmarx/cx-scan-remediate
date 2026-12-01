@@ -1,7 +1,8 @@
 name: Go release - Docker
 
-# Reusable: builds a linux/amd64 image from the prebuilt Linux binary of the published GitHub release (verified
-# against checksums.txt), pushes it to Docker Hub and, unless sign is false (dev runs), signs it with Cosign. The
+# Reusable: builds a linux/amd64 image from the prebuilt Linux binary of the published GitHub release
+# (cxscanremediate_<ver>_linux_x64.tar.gz, verified against cxscanremediate_<ver>_checksums.txt; <ver> = tag without
+# a leading v), pushes it to Docker Hub and, unless sign is false (dev runs), signs it with Cosign. The
 # build, push and sign steps follow Checkmarx/ast-cli's release workflow: `docker build` in a temp dir that holds
 # only the Dockerfile and the binary, `docker push` per tag, `cosign sign --yes --key env://COSIGN_PRIVATE_KEY`
 # by tag. The Dockerfile expects `cxscanremediate` in its context.
@@ -108,22 +109,26 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          ver="${TAG#v}"
+          archive="cxscanremediate_${ver}_linux_x64.tar.gz"
+          sums="cxscanremediate_${ver}_checksums.txt"
           dl="${RUNNER_TEMP}/release-download"
           mkdir -p "$dl"
-          gh release download "$TAG" --dir "$dl" -p cxscanremediate_linux_amd64 -p checksums.txt
+          gh release download "$TAG" --dir "$dl" -p "$archive" -p "$sums"
           cd "$dl"
-          [ -f checksums.txt ] || { echo "::error::Release ${TAG} has no checksums.txt"; exit 1; }
-          [ -f cxscanremediate_linux_amd64 ] || { echo "::error::Release ${TAG} has no cxscanremediate_linux_amd64"; exit 1; }
-          # The binary must be listed in checksums.txt and match it.
-          awk '{sub(/^\*/, "", $2); print $2}' checksums.txt | grep -qxF -- cxscanremediate_linux_amd64 \
-            || { echo "::error::cxscanremediate_linux_amd64 is not listed in checksums.txt of release ${TAG}"; exit 1; }
-          sha256sum -c --ignore-missing checksums.txt \
+          [ -f "$sums" ] || { echo "::error::Release ${TAG} has no ${sums}"; exit 1; }
+          [ -f "$archive" ] || { echo "::error::Release ${TAG} has no ${archive}"; exit 1; }
+          # The archive must be listed in the checksums file and match it.
+          awk '{sub(/^\*/, "", $2); print $2}' "$sums" | grep -qxF -- "$archive" \
+            || { echo "::error::${archive} is not listed in ${sums} of release ${TAG}"; exit 1; }
+          sha256sum -c --ignore-missing "$sums" \
             || { echo "::error::Checksum verification failed for release ${TAG}"; exit 1; }
           cd - >/dev/null
-          # Build dir with only the Dockerfile and the binary, as in ast-cli
+          # Build dir with only the Dockerfile and the binary, as in ast-cli (LICENSE.txt is not extracted)
           build_dir="$(mktemp -d)"
           cp Dockerfile "${build_dir}/Dockerfile"
-          cp "${dl}/cxscanremediate_linux_amd64" "${build_dir}/cxscanremediate"
+          tar -xzf "${dl}/${archive}" -C "$build_dir" cxscanremediate \
+            || { echo "::error::${archive} has no cxscanremediate"; exit 1; }
           chmod +x "${build_dir}/cxscanremediate"
           ls -la "$build_dir"
           echo "build_dir=${build_dir}" >> "$GITHUB_OUTPUT"

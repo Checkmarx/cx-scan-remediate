@@ -1,14 +1,22 @@
 name: Go release - build
 
 # Reusable stage 1 of a release: validate inputs, build the selected platforms with GoReleaser (macOS signed
-# and notarized with gon), then create a draft release (Windows binaries attached as unsigned-<name>
-# for DevOps to sign); with create_release off it only builds (dry run, `dist` artifact). The draft carries
-# build-manifest.txt (tag, commit, ref, dev flag and the SHA-256 of every other draft asset), Cosign-signed in
-# the release environment; go-release-publish.yml refuses a draft that does not match it, then publishes it.
-# Dev runs (dev: true) sign nothing: Linux runner only, no manifest, Windows .exe under its real name,
-# checksums.txt generated here, and the release is published by this run as a prerelease that is never
-# `latest`. There is no Docker here; the image is pushed by go-release-publish.yml. On failure a draft (never a
-# published release) is deleted.
+# and notarized with gon), then create the GitHub release; with create_release off it only builds (dry run,
+# `dist` artifact). Three release shapes, told apart by `dev` and `windows`:
+#   - dev (dev: true): Linux runner only, nothing signed, no manifest; one run publishes a prerelease that is
+#     never `latest`; Windows zips under their real names.
+#   - real without Windows (dev: false, windows: false): one run publishes a normal release, marked `latest`
+#     unless the tag is below the current latest; no manifest, no Cosign, no Secrets Manager in the release job.
+#   - real with Windows (dev: false, windows: true): a DRAFT with the raw Windows binary attached as
+#     unsigned-cxscanremediate_windows_amd64.exe for DevOps to sign, the Windows zips as unsigned-<zip name>, and
+#     build-manifest.txt (tag, commit, ref, dev flag and SHA-256 of every other draft asset), Cosign-signed in the
+#     release environment; go-release-publish.yml refuses a draft that does not match it, re-packs the zips with
+#     the signed binary, then publishes it.
+# Assets have Checkmarx/ast-cli's shape: cxscanremediate_<ver>_<os>_<arch>.tar.gz (.zip on Windows) and an
+# unversioned copy of each (<ver> = tag without a leading v); no raw binaries. The single-run shapes (dev, or real
+# without Windows) attach cxscanremediate_<ver>_checksums.txt, generated here, and publish in this run. There
+# is no Docker here; the image is pushed by go-release-publish.yml. On failure a draft (never a published
+# release) is deleted.
 
 on:
   workflow_call:
@@ -30,12 +38,12 @@ on:
         default: true
         type: boolean
       create_release:
-        description: "Create a GitHub release with the built assets (a draft unless dev); off = build only"
+        description: "Create a GitHub release with the built assets (a draft only for a real release with Windows); off = build only"
         required: false
         default: true
         type: boolean
       dev:
-        description: "Test run: unsigned, published as a prerelease (never `latest`) by this run, may start from any ref"
+        description: "Test run: unsigned, published as a prerelease (never `latest`) by this run, may start from any ref. Off = real release (default branch only)"
         required: false
         default: true
         type: boolean
@@ -83,7 +91,7 @@ on:
         required: false
     outputs:
       release_url:
-        description: "URL of the release (draft unless dev; empty when create_release is false)"
+        description: "URL of the release (a draft only for a real release with Windows; empty when create_release is false)"
         value: ${{ jobs.draft-release.outputs.release_url }}
 
 permissions: {}            # workflow default — deny all
@@ -295,8 +303,8 @@ jobs:
         if: inputs.macos && !inputs.dev
         run: |
           set -euo pipefail
-          bin="$(jq -r '.[] | select(.type == "Binary" and .name == "cxscanremediate_darwin_all") | .path' dist/artifacts.json | head -n 1)"
-          [ -n "$bin" ] && [ -f "$bin" ] || { echo "::error::cxscanremediate_darwin_all not found in dist/artifacts.json"; exit 1; }
+          bin="$(jq -r '.[] | select(.type == "Binary" and .goos == "darwin" and .goarch == "all") | .path' dist/artifacts.json | head -n 1)"
+          [ -n "$bin" ] && [ -f "$bin" ] || { echo "::error::The darwin universal binary was not found in dist/artifacts.json"; exit 1; }
           codesign --verify --strict --verbose=2 "$bin"
           info="$(codesign -dvv "$bin" 2>&1)"
           echo "$info"
@@ -315,9 +323,9 @@ jobs:
           set -euo pipefail
           failed=false
           for goos in ${GOOS_LIST//,/ }; do
-            count="$(jq --arg g "$goos" '[.[] | select(.type == "Binary" and (.name | startswith("cxscanremediate_")) and .goos == $g)] | length' dist/artifacts.json)"
+            count="$(jq --arg g "$goos" '[.[] | select(.type == "Archive" and .goos == $g)] | length' dist/artifacts.json)"
             if [ "$count" -eq 0 ]; then
-              echo "::error::No ${goos} binary was built; check builds in ${GR_CONFIG}"
+              echo "::error::No ${goos} archive was built; check builds and archives in ${GR_CONFIG}"
               failed=true
             fi
           done
@@ -332,7 +340,9 @@ jobs:
           retention-days: 7
 
   draft-release:
-    # Non-dev: draft with the signed build manifest, published by go-release-publish.yml. Dev: published here.
+    # Single-run release (dev, or real without Windows): published here. Manifest release (real with Windows): a
+    # draft with the Cosign-signed build manifest, published by go-release-publish.yml. The environment approval
+    # of this job is the publish gate for the single-run path.
     name: GitHub release
     needs: [preflight, build]
     if: inputs.create_release
@@ -341,7 +351,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write      # gh release create
-      id-token: write      # AWS OIDC for Secrets Manager (Cosign key for the build manifest; non-dev only)
+      id-token: write      # AWS OIDC for Secrets Manager (Cosign key for the build manifest; real release with Windows only)
     outputs:
       created: ${{ steps.create.outputs.created }}
       release_url: ${{ steps.create.outputs.url }}
@@ -352,8 +362,10 @@ jobs:
           use-policy-store: true
           api-key: ${{ secrets.STEP_SECURITY_API_KEY }}
 
+      # Cosign / Secrets Manager / build manifest steps below run for a manifest release only:
+      # !inputs.dev && inputs.windows. A single-run release is inputs.dev || !inputs.windows.
       - name: Check secrets
-        if: ${{ !inputs.dev }}
+        if: ${{ !inputs.dev && inputs.windows }}
         env:
           HAS_ROLE_ARN: ${{ secrets.SECRET_MANAGER_ROLE_ARN != '' }}
           HAS_AWS_REGION: ${{ secrets.SECRET_MANAGER_AWS_REGION != '' }}
@@ -377,49 +389,78 @@ jobs:
 
       - name: Stage release assets
         env:
+          TAG: ${{ inputs.tag }}
           EXTRA_ASSETS: ${{ inputs.extra_assets }}
-          DEV: ${{ inputs.dev }}
+          SINGLE_RUN: ${{ inputs.dev || !inputs.windows }}
         run: |
           set -euo pipefail
-          # Stage under the asset names (raw binaries share their path with the build output).
-          # Non-dev: Windows binaries become unsigned-<name> drop-offs and checksums.txt is generated at publish.
+          # Every archive, under its asset name. Manifest release: the Windows zips become unsigned-<name> and the
+          # raw Windows binary unsigned-cxscanremediate_windows_amd64.exe (DevOps signs the .exe, Publish re-packs
+          # the zips with it); the checksums file is then generated at publish.
           stage="${RUNNER_TEMP}/assets"
           mkdir -p "$stage"
+          manifest=true; [ "$SINGLE_RUN" = "true" ] && manifest=false
           while IFS=$'\t' read -r type goos name path; do
-            if [ "$type" = "Binary" ] && [ "$goos" = "windows" ] && [ "$DEV" != "true" ]; then
+            if [ "$type" = "Binary" ]; then
+              name="unsigned-cxscanremediate_windows_amd64.exe"
+            elif [ "$goos" = "windows" ] && [ "$manifest" = "true" ]; then
               name="unsigned-${name}"
             fi
+            [ ! -e "${stage}/${name}" ] || { echo "::error::Two build outputs map to the asset ${name}"; exit 1; }
             cp "$path" "${stage}/${name}"
-          done < <(jq -r '.[]
-            | select((.type == "Binary" and (.name | startswith("cxscanremediate_"))) or .type == "Archive")
+          done < <(jq -r --arg manifest "$manifest" '.[]
+            | select(.type == "Archive"
+                or ($manifest == "true" and .type == "Binary" and .goos == "windows" and .goarch == "amd64"))
             | [.type, (.goos // "-"), .name, .path] | @tsv' dist/artifacts.json)
           # The process substitution hides jq failures from set -e, so check the result
           built=("$stage"/*)
           [ -e "${built[0]}" ] || { echo "::error::No release assets found in dist/artifacts.json"; exit 1; }
+          if [ "$manifest" = "true" ] && [ ! -f "${stage}/unsigned-cxscanremediate_windows_amd64.exe" ]; then
+            echo "::error::No Windows binary in dist/artifacts.json for DevOps to sign"
+            exit 1
+          fi
+          # Consumers build the names from the tag: GoReleaser's version must be the tag without a leading v, and
+          # each versioned archive needs its unversioned copy
+          ver="${TAG#v}"; versioned=0; other=0
+          for a in "${built[@]}"; do
+            case "${a##*/}" in
+              *.exe) ;;
+              cxscanremediate_"${ver}"_*|unsigned-cxscanremediate_"${ver}"_*) versioned=$((versioned + 1)) ;;
+              *) other=$((other + 1)) ;;
+            esac
+          done
+          if [ "$versioned" -eq 0 ] || [ "$versioned" -ne "$other" ]; then
+            echo "::error::Expected every archive as cxscanremediate_${ver}_<os>_<arch> plus an unversioned copy (${versioned} versioned, ${other} other); check archives in the GoReleaser config"
+            exit 1
+          fi
 
           read -r -a extras <<< "$EXTRA_ASSETS"
           for f in "${extras[@]}"; do
             [ -f "$f" ] || { echo "::error::extra asset not found: $f"; exit 1; }
             cp "$f" "${stage}/"
           done
-          # Names go into build-manifest.txt / checksums.txt and the step summary
+          # Names go into build-manifest.txt / the checksums file and the step summary
           if ls -A "$stage" | grep -qvE '^[A-Za-z0-9._-]+$'; then
             echo "::error::A staged asset name has characters outside [A-Za-z0-9._-]"
             exit 1
           fi
 
-      # Dev only. Covers every asset, extra assets included ("<hash>  <name>", the format go-release-docker.yml expects)
-      - name: Write checksums.txt
-        if: inputs.dev
+      # Single-run release only. Covers every asset, extra assets included ("<hash>  <name>", the format
+      # go-release-docker.yml and the scan scripts expect)
+      - name: Write checksums file
+        if: inputs.dev || !inputs.windows
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           stage="${RUNNER_TEMP}/assets"
-          (cd "$stage" && sha256sum --text -- *) > "${RUNNER_TEMP}/checksums.txt"
-          mv "${RUNNER_TEMP}/checksums.txt" "$stage/"
-          cat "$stage/checksums.txt"
+          sums="cxscanremediate_${TAG#v}_checksums.txt"
+          (cd "$stage" && sha256sum --text -- *) > "${RUNNER_TEMP}/${sums}"
+          mv "${RUNNER_TEMP}/${sums}" "$stage/"
+          cat "$stage/${sums}"
 
       - name: Configure AWS Credentials for Secrets Manager
-        if: ${{ !inputs.dev }}
+        if: ${{ !inputs.dev && inputs.windows }}
         uses: step-security/configure-aws-credentials@169c21e4c75dca522fb69a37bfdb5d8d634b9da4 # v6.3.0
         with:
           role-to-assume: ${{ secrets.SECRET_MANAGER_ROLE_ARN }}
@@ -427,7 +468,7 @@ jobs:
           role-session-name: release-secrets-fetch
 
       - name: Fetch Cosign keys from AWS Secrets Manager
-        if: ${{ !inputs.dev }}
+        if: ${{ !inputs.dev && inputs.windows }}
         uses: step-security/aws-secretsmanager-get-secrets@102b6b2a2528747bcc321bb99ef326d8be7ef58f # v3.0.1
         with:
           secret-ids: |
@@ -436,13 +477,13 @@ jobs:
             COSIGN_PASSWORD,cosign/password
 
       - name: Install Cosign
-        if: ${{ !inputs.dev }}
+        if: ${{ !inputs.dev && inputs.windows }}
         uses: step-security/cosign-installer@8c02650536457a1c912424ab6cb9734aa3eceb56 # v4.1.1
 
-      # Non-dev only. Signed before the draft exists, so publish can refuse any asset replaced or added later.
+      # Manifest release only. Signed before the draft exists, so publish can refuse any asset replaced or added later.
       # --use-signing-config=false keeps the detached signature (cosign v3 otherwise only writes a bundle).
       - name: Write and sign build manifest
-        if: ${{ !inputs.dev }}
+        if: ${{ !inputs.dev && inputs.windows }}
         env:
           TAG: ${{ inputs.tag }}
           DEV: ${{ inputs.dev }}
@@ -463,9 +504,11 @@ jobs:
           cosign verify-blob --key "$pub" --signature "${m}.sig" "$m"
           mv "$m" "${m}.sig" "$stage/"
 
-      # Created as a draft with every asset attached (immutable releases take no assets once published); a dev
-      # release is then published here as a prerelease that is never `latest`. created=true is written first,
-      # so cleanup also removes a draft left by a partial create or a failed un-draft.
+      # Created as a draft with every asset attached (immutable releases take no assets once published). A
+      # single-run release is then published here: dev as a prerelease that is never `latest`; real as a normal
+      # release, `latest` unless the tag is below the current latest. A manifest release stays a draft for
+      # go-release-publish.yml. created=true is written first, so cleanup also removes a draft left by a partial
+      # create or a failed un-draft.
       - name: Create release
         id: create
         env:
@@ -473,6 +516,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
           DEV: ${{ inputs.dev }}
+          SINGLE_RUN: ${{ inputs.dev || !inputs.windows }}
           TITLE_PREFIX: ${{ inputs.release_title_prefix != '' && inputs.release_title_prefix || github.event.repository.name }}
           RELEASE_SHA: ${{ github.sha }}
         run: |
@@ -488,15 +532,47 @@ jobs:
 
           echo "created=true" >> "$GITHUB_OUTPUT"
           gh release create "$TAG" "${assets[@]}" --draft --target "$RELEASE_SHA" --title "${TITLE_PREFIX} ${TAG}" --generate-notes
-          if [ "$DEV" = "true" ]; then
-            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          if [ "$SINGLE_RUN" = "true" ]; then
+            if [ "$DEV" = "true" ]; then
+              flags=(--prerelease --latest=false)
+            else
+              marked="marked latest"
+              # A tag below the current latest (e.g. a patch of an older line) must not take `latest`; same rule
+              # as go-release-publish.yml: sort -V, leading v ignored, "-" as "~" so 1.2.0-rc.1 < 1.2.0.
+              err="$(mktemp)"; trap 'rm -f "$err"' EXIT
+              if latest="$(gh api "repos/${GH_REPO}/releases/latest" -q .tag_name 2> "$err")"; then
+                lookup=ok
+              elif grep -q 'HTTP 404' "$err"; then
+                lookup=ok; latest=""   # no latest release yet
+              else
+                lookup=failed
+              fi
+              ver() { local v="${1#v}"; echo "${v//-/\~}"; }
+              if [ "$lookup" = "failed" ]; then
+                echo "::warning::Could not look up the current latest release; publishing ${TAG} without marking it latest"
+                flags=(--latest=false)
+                marked="not marked latest (latest release lookup failed; set latest by hand)"
+              elif [ -n "$latest" ] \
+                && [ "$(printf '%s\n%s\n' "$(ver "$latest")" "$(ver "$TAG")" | sort -V | tail -n 1)" != "$(ver "$TAG")" ]; then
+                echo "::warning::${TAG} is lower than the current latest release ${latest}; publishing it without marking it latest"
+                flags=(--latest=false)
+                marked="not marked latest (${latest} is higher)"
+              else
+                flags=(--latest)
+              fi
+            fi
+            gh release edit "$TAG" --draft=false "${flags[@]}"
           fi
           url="$(gh release view "$TAG" --json url -q .url)"
           echo "url=${url}" >> "$GITHUB_OUTPUT"
 
-          if [ "$DEV" = "true" ]; then
+          if [ "$SINGLE_RUN" = "true" ]; then
             {
-              echo "### Dev prerelease published (unsigned, not latest): ${url}"
+              if [ "$DEV" = "true" ]; then
+                echo "### Dev prerelease published (unsigned, not latest): ${url}"
+              else
+                echo "### Release published, ${marked}: ${url}"
+              fi
               for a in "${assets[@]}"; do echo "- \`${a##*/}\`"; done
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -504,7 +580,8 @@ jobs:
           {
             echo "### Draft release created: ${url}"
             for a in "${assets[@]}"; do echo "- \`${a##*/}\`"; done
-            for a in "$stage"/unsigned-*; do
+            # Only the raw .exe is signed; Publish re-packs the unsigned-*.zip drop-offs with the signed file
+            for a in "$stage"/unsigned-*.exe; do
               [ -e "$a" ] || continue
               file="${a##*/}"
               echo ""
@@ -512,6 +589,7 @@ jobs:
               echo "1. Download \`${file}\` from the draft release above."
               echo "   SHA256: \`$(sha256sum "$a" | awk '{print $1}')\`"
               echo "2. Sign it, then upload the signed file to the same draft as \`signed-${file#unsigned-}\`."
+              echo "   Leave the unsigned-*.zip files alone: Publish re-packs them with the signed binary."
               echo "3. Run the publish workflow for \`${TAG}\`."
             done
           } >> "$GITHUB_STEP_SUMMARY"

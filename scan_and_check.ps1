@@ -134,6 +134,11 @@ function Invoke-Main {
     if ($script:CaCert -and -not (Test-Path -LiteralPath $script:CaCert -PathType Leaf)) {
         Stop-Script 2 "CXSR_CA_CERT file not found: $($script:CaCert)"
     }
+    # CXSR_VERSION ends up in a URL and a file name, so only a release tag is accepted
+    $pinned = Get-Env @('CXSR_VERSION')
+    if ($pinned -and $pinned -cnotmatch '\Av?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
+        Stop-Script 2 'CXSR_VERSION must be a release tag such as v0.0.11 or 1.2.0-rc.1'
+    }
     if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
         Stop-Script 2 'curl.exe was not found; it ships with Windows 10 (1803+) and Windows Server 2019+'
     }
@@ -146,7 +151,7 @@ function Invoke-Main {
         Stop-Script 2 "Unsupported platform ($arch): this script supports Windows on x64 only; use scan_and_check.sh on Linux"
     }
     $cliPlatform = 'windows_x64'
-    $toolAsset = 'cxscanremediate_windows_amd64.exe'
+    $toolPlatform = 'windows_x64'
 
     # A directory given in CXSR_WORKDIR is kept (it is the caller's); a temporary one is removed at the end.
     $ownWorkDir = -not (Get-Env @('CXSR_WORKDIR'))
@@ -216,14 +221,28 @@ function Invoke-Main {
             if (-not $toolVersion) { Stop-Script $scanRc 'Could not determine the latest cxscanremediate release; the threshold failure stands' }
         }
         $toolBase = "https://github.com/$releaseRepo/releases/download/$toolVersion"
-        $tool = Join-Path $workDir 'cxscanremediate.exe'
+        # Asset names carry the version without a leading v (cxscanremediate_1.2.3_windows_x64.zip)
+        $toolVer = $toolVersion -creplace '^v', ''
+        $toolAsset = "cxscanremediate_${toolVer}_${toolPlatform}.zip"
+        $toolZip = Join-Path $workDir $toolAsset
         try {
-            Invoke-Download @('-fsSL', "$toolBase/$toolAsset", '-o', $tool)
-            Invoke-Download @('-fsSL', "$toolBase/checksums.txt", '-o', (Join-Path $workDir 'tool_checksums.txt'))
+            Invoke-Download @('-fsSL', "$toolBase/$toolAsset", '-o', $toolZip)
+            Invoke-Download @('-fsSL', "$toolBase/cxscanremediate_${toolVer}_checksums.txt", '-o', (Join-Path $workDir 'tool_checksums.txt'))
         } catch {
             Stop-Script $scanRc 'Could not download cxscanremediate; the threshold failure stands'
         }
-        Confirm-Checksum $tool (Join-Path $workDir 'tool_checksums.txt') $toolAsset
+        Confirm-Checksum $toolZip (Join-Path $workDir 'tool_checksums.txt') $toolAsset
+        # Unpacked into its own directory, so its LICENSE.txt never mixes with the AST CLI's files
+        $toolDir = Join-Path $workDir 'cxscanremediate'
+        $tool = Join-Path $toolDir 'cxscanremediate.exe'
+        # never run a binary left in a reused CXSR_WORKDIR by an earlier run
+        Remove-Item -LiteralPath $toolDir -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            Expand-Archive -LiteralPath $toolZip -DestinationPath $toolDir -Force
+        } catch {
+            Stop-Script 3 "Could not unpack cxscanremediate from ${toolAsset}: $($_.Exception.Message)"
+        }
+        if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { Stop-Script 3 "Could not unpack cxscanremediate from $toolAsset" }
 
         # The tool reads its whole configuration from the environment (the CXSR_* variables
         # above, CX_* and GITHUB_TOKEN), so nothing, least of all a credential, is on its
